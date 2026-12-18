@@ -1,0 +1,4 @@
+type shape = Circle of i8 | Rect of i8 * i8
+let area s = match s with | Circle r -> r * r | Rect (w, h) -> w * h
+let mk = Circle 3
+let main = fun () -> let a = area mk in let b = area (Rect (2, 3)) in ()

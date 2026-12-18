@@ -1,0 +1,3 @@
+(* trap_sys.ml8 — invalid-syscall trap witness: raw.syscall 99 (outside
+   0..18) → "ml8: invalid syscall\n" on the UART + fresh Ready. *)
+let main = fun () -> let r = raw.syscall 99 0 0 0 in ()

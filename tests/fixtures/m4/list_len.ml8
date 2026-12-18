@@ -1,0 +1,3 @@
+let rec len l = match l with | [] -> 0 | _ :: t -> 1 + len t
+let rec sum l = match l with | [] -> 0 | h :: t -> h + sum t
+let main = fun () -> let n = len [1; 2; 3; 4] in let s = sum [10; 20] in ()

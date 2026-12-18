@@ -1,0 +1,11 @@
+let main = fun () ->
+    let a : i32 = 70000 in
+    let b : i32 = 13 in
+    let m = a * b in
+    let d = a / b in
+    let r = a mod b in
+    let s = a lsl 3 in
+    let u : u8 = 200 in
+    let v = u + 100 in
+    let w = -a in
+    ()

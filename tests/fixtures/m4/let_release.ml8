@@ -1,0 +1,5 @@
+let classify n =
+    match n with
+    | 0 -> "zero"
+    | _ -> "many"
+let main = fun () -> let b = classify 3 = "zero" in ()

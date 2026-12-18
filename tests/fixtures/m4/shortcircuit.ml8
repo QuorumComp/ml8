@@ -1,0 +1,2 @@
+let safe x = x <> 0 && 100 / x > 1
+let main = fun () -> let a = safe 0 in let b = false && (1 / 0 = 0) in ()

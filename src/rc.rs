@@ -479,7 +479,13 @@ impl RcCtx {
                             span: *span,
                         };
                         let t = self.fresh_temp();
-                        return Ok(CoreExpr::Let {
+                        // The ORIGINAL binding and value stay in place — only
+                        // the body is wrapped: the temp captures the body's
+                        // value, the release runs after it and before the
+                        // temp is read. (Replacing the whole Let here would
+                        // drop the binding and its value: every read of the
+                        // binder — the release itself included — would dangle.)
+                        let wrap = CoreExpr::Let {
                             local: t,
                             name: format!("_x{t}"),
                             value: Box::new(b),
@@ -489,6 +495,14 @@ impl RcCtx {
                                 ty: ty.clone(),
                                 span: *span,
                             }),
+                            ty: ty.clone(),
+                            span: *span,
+                        };
+                        return Ok(CoreExpr::Let {
+                            local: *local,
+                            name: name.clone(),
+                            value: Box::new(v),
+                            body: Box::new(wrap),
                             ty: ty.clone(),
                             span: *span,
                         });

@@ -1,0 +1,7 @@
+(* trap_oom.ml8 — out-of-memory trap witness (run with --heap 512):
+   100 cons cells × 8 bytes = 800 > 512 → the allocator exhausts the
+   heap mid-construction → "ml8: out of memory\n" on the UART + fresh
+   Ready. The list stays live (each cons links the previous), so reuse
+   cannot save it — exhaustion is the only outcome. *)
+let rec rep n l = if n = 0 then l else rep (n - 1) (n :: l)
+let main = fun () -> let a = rep 100 [] in ()

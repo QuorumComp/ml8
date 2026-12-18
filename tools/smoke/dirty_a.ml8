@@ -1,0 +1,13 @@
+(* dirty_a.ml8 — the dirty-RAM predecessor: allocates ~200 cons cells
+   plus a tuple, then releases everything at scope exit — the destructor
+   sweep threads every dead block through the RC worklists and the
+   allocator, leaving rc/size/next-pointer residue all over the client
+   BSS/heap pool. The NEXT program (compute again) must still run: its
+   startup explicitly initialises every control word (brief §3.5). *)
+let rec rep n l = if n = 0 then l else rep (n - 1) (n :: l)
+let main = fun () ->
+    let a = rep 100 [] in
+    let b = rep 100 (1 :: []) in
+    let c = (a, b) in
+    let d = c in
+    ()

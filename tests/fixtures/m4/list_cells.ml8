@@ -1,0 +1,1 @@
+let main = fun () -> let l = [1; 2] in ()

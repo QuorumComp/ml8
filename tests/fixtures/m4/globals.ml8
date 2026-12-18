@@ -1,0 +1,3 @@
+let mutable counter : i8 = 0
+let bump () = counter <- counter + 1
+let main = fun () -> bump (); bump (); ()

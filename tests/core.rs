@@ -3045,6 +3045,117 @@ fn m3b_heap_let_in_non_exit_position_releases_at_its_scope_end() {
     assert!(wrapped, "the release wraps the completed body value through a temp");
 }
 
+/// Every local read of a function body must be bound by a `Let`, a parameter
+/// or a match-extraction output (the emitter's frame-slot set). A dangling
+/// read is the signature of a dropped binding (the M4 escalation defect).
+fn assert_no_dangling_locals(f: &ml8::core::CoreFn) {
+    let body = f.body.as_ref().expect("body");
+    let mut binds: std::collections::HashSet<ml8::core::LocalId> = f.params.iter().map(|p| p.local).collect();
+    let mut reads: Vec<(ml8::core::LocalId, &'static str)> = vec![];
+    let nodes = m3b_collect_expr(
+        body,
+        &|e| matches!(e, CE::Let { .. } | CE::Var { .. } | CE::Project { .. } | CE::App { .. } | CE::Match { .. }),
+    );
+    for e in &nodes {
+        match e {
+            CE::Let { local, .. } => {
+                binds.insert(*local);
+            }
+            CE::Var { local, .. } => reads.push((*local, "Var")),
+            CE::Project { target, .. } => reads.push((*target, "Project")),
+            CE::App { callee: CC::Value { local }, .. } => reads.push((*local, "call callee")),
+            CE::Match { scrut, arms, .. } => {
+                reads.push((*scrut, "match scrutinee"));
+                for arm in arms {
+                    for s in &arm.steps {
+                        match s {
+                            CoreStep::ExtractCtorField { out, value, .. }
+                            | CoreStep::ExtractTupleField { out, value, .. } => {
+                                binds.insert(*out);
+                                reads.push((*value, "extraction source"));
+                            }
+                            CoreStep::TestTag { value, .. }
+                            | CoreStep::TestIntEq { value, .. }
+                            | CoreStep::TestCharEq { value, .. }
+                            | CoreStep::TestBoolEq { value, .. }
+                            | CoreStep::TestStrEq { value, .. } => reads.push((*value, "test source")),
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for (local, what) in &reads {
+        assert!(
+            binds.contains(local),
+            "dangling {what}: local {local} is never bound in `{}`",
+            f.name
+        );
+    }
+}
+
+#[test]
+fn m3b_let_nonexit_release_keeps_the_binding_and_its_value() {
+    // Regression (M4 escalation): the non-exit heap-let release path used to
+    // REPLACE the whole `Let{local, value}` with the temp/release wrap —
+    // dropping the original binding and its value (the call vanished and
+    // every read of the binder, the release included, dangled). Trigger: mono
+    // lifts `classify 3` into an evaluation-order temp inside the `=` operand,
+    // so the heap binder dies at a non-exit position. The pinned shape:
+    //   Let{y, value: v, body: Let{t, value: b, body: Seq{Release(Var y), Var t}}}
+    let core = m3b(
+        "let classify n = match n with | 0 -> \"zero\" | _ -> \"many\"\n\
+         let main = fun () -> let b = classify 3 = \"zero\" in ()",
+    );
+    let main = fn_by_name(&core, "main").remove(0);
+    let body = main.body.as_ref().expect("body").clone();
+    // Exactly one release — the dying binder's (the statics borrow).
+    let rels = m3b_collect_expr(&body, &|e| matches!(e, CE::Release { .. }));
+    assert_eq!(rels.len(), 1, "the non-exit binder is released exactly once: {rels:?}");
+    let y = released_local(&rels[0]);
+    // The binding survives: a Let{y, …} exists and its value still holds the call.
+    let lets = m3b_collect_expr(&body, &|e| matches!(e, CE::Let { .. }));
+    let l2 = lets
+        .iter()
+        .find(|e| matches!(e, CE::Let { local, .. } if *local == y))
+        .expect("Let{y, …} survives — the wrap must not drop the binding");
+    let (value2, wrap_body) = match l2 {
+        CE::Let { value, body, .. } => (value, body),
+        _ => unreachable!("filtered to Let nodes"),
+    };
+    let apps = m3b_collect_expr(&value2, &|e| matches!(e, CE::App { .. }));
+    assert!(!apps.is_empty(), "the binder's value keeps the call (no missing App)");
+    // The body is the wrap: Let{t, value: b, body: Seq{Release(Var y), Var t}}.
+    match wrap_body.as_ref() {
+        CE::Let { local: t, value: b2, body: seq, .. } => {
+            match seq.as_ref() {
+                CE::Sequence { lhs, rhs, .. } => {
+                    assert!(
+                        matches!(lhs.as_ref(), CE::Release { value, .. }
+                            if matches!(value.as_ref(), CE::Var { local, .. } if *local == y)),
+                        "the sequence's lhs releases the binder: {lhs:?}"
+                    );
+                    assert!(
+                        matches!(rhs.as_ref(), CE::Var { local, .. } if local == t),
+                        "the sequence's rhs reads the temp: {rhs:?}"
+                    );
+                }
+                other => panic!("the wrap body is not the release/read sequence: {other:?}"),
+            }
+            // The comparison (the binder's use) lives in the captured body
+            // value — evaluated BEFORE the release (release/use order).
+            let eqs = m3b_collect_expr(b2, &|e| matches!(e, CE::Eq { .. }));
+            assert_eq!(eqs.len(), 1, "the use stays inside the captured body value: {b2:?}");
+        }
+        other => panic!("the binder's body is not the temp wrap: {other:?}"),
+    }
+    // No dangling reads anywhere in the program (the defect's signature).
+    for f in &core.functions {
+        assert_no_dangling_locals(f);
+    }
+}
+
 #[test]
 fn m3b_moved_inner_let_needs_no_release() {
     // The same non-exit shape where the binder's last use MOVES it: the

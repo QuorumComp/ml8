@@ -1,0 +1,3 @@
+let dead_code x = x * x + 1
+let used x = x + 1
+let main = fun () -> let u = used 2 in ()

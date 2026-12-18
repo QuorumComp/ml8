@@ -1,0 +1,37 @@
+(* compute.ml8 — M2 execution witness (one program, many findings):
+   - i32 mul/div/mod/shift over 32-bit binder frames      (K6, K11, K12)
+   - a 10,000-iteration tail loop                          (K9, O(1) ring)
+   - 32-bit equality: call-result ladder + u32 ceiling     (K10)
+   - let-bound tuple match                                 (K6)
+   - list construction + length + scope-exit release       (RC runtime)
+   - string content equality + length mismatch             (K14, N1)
+   - short-circuit || skipping a would-trap RHS            (task 10)
+   Prints O+K to the SCREEN (charOut) and the UART (debugCharOut) on
+   success, F+A+I+L otherwise; exits through KExit → fresh Ready. *)
+let emit_screen c = let r = raw.syscall 3 c 0 0 in ()
+let emit_uart c = let r = raw.syscall 6 c 0 0 in ()
+let rec loop (n : i32) (acc : i32) = if n = 0 then acc else loop (n - 1) (acc + 1)
+let rec len l = match l with | [] -> 0 | _ :: t -> 1 + len t
+let main = fun () ->
+    let a : i32 = 65536 in
+    let b : i32 = 65535 in
+    let zb : i32 = 0 in
+    let q = a / b in
+    let r = a mod b in
+    let s = a lsl 3 in
+    let t = loop 10000 0 in
+    let u : u32 = 4000000000 in
+    let p = (3, 4) in
+    let ps = (match p with | (x, y) -> x + y) in
+    let l = [1; 2; 3] in
+    let ln = len l in
+    let se = ("abc" = "abc") && not ("abc" = "abd") && not ("ab" = "abc") in
+    let sc = (q = 1) || (a / zb = 0) in
+    let ok1 = (q = 1) && (r = 1) && (s = 524288) in
+    let ok2 = (t = 10000) && (u = 4000000000) in
+    let ok = ok1 && ok2 && (ps = 7) && (ln = 3) && se && sc in
+    if ok then
+        (emit_screen 79; emit_screen 75; emit_uart 79; emit_uart 75)
+    else
+        (emit_screen 70; emit_screen 65; emit_screen 73; emit_screen 76;
+         emit_uart 70; emit_uart 65; emit_uart 73; emit_uart 76)

@@ -1,0 +1,4 @@
+(* trap_div.ml8 — division-by-zero trap witness: the exact fixed message
+   "ml8: division by zero\n" on the UART (KDebugCharacterOut → emulator
+   stdout under -u), entry SPs restored, SYS KExit → fresh Ready. *)
+let main = fun () -> let z = 1 / 0 in ()

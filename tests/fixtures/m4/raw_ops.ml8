@@ -1,0 +1,6 @@
+let main = fun () ->
+    let p : u16 = 49152 in
+    let v = raw.peek8 p in
+    let _w = raw.poke8 p v in
+    let s = raw.syscall 0 in
+    ()

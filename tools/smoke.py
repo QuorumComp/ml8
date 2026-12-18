@@ -1,0 +1,362 @@
+#!/usr/bin/env python3
+"""smoke.py — M2 execution-evidence harness for the ml8 backend (M4 review).
+
+Builds every tools/smoke/*.ml8 witness with the real toolchain (ml8
+--emit-asm → motorrc8 → xlink -chc8s -fhc800 -sEntry … -f hc800), copies
+the NPs onto a FAT volume, boots the REAL kernel on the emulator
+(--headless --fast --dbg-port, UART file-host `-u <scratch>` so every
+KDebugCharacterOut character lands on the emulator's stdout) and drives
+the runs through the debug protocol: type the program at the `Ready.`
+prompt, run until a fresh `Ready.` appears below the echoed command (the
+program exited through SYS KExit).
+
+Run sequence (one emulator instance — later programs see earlier ones'
+RAM residue):
+
+  1. COMPUTE   baseline: the full compute/print witness must print O+K
+               on the SCREEN and on the UART capture.
+  2. DIRTYA    the dirty-RAM predecessor: ~200 cons cells + a tuple,
+               allocated then released (destructor sweep + allocator
+               leave rc/size/next residue over the client pool).
+  3. COMPUTE   the post-dirty rerun must STILL print O+K — proof the
+               startup explicitly initialises every control word
+               (brief §3.5 dirty-RAM guarantee).
+  4. TRAPD     division by zero → exact UART "ml8: division by zero\n"
+               + fresh Ready.
+  5. TRAPS     raw.syscall 99 → exact UART "ml8: invalid syscall\n"
+               + fresh Ready.
+  6. TRAPO     (--heap 512) a 100-cell live list exhausts the heap →
+               exact UART "ml8: out of memory\n" + fresh Ready.
+
+Exit 0 iff every expectation holds. All captured outputs (screen dumps
+and UART deltas, repr'd) are printed for the report. The emulator
+process is always terminated; the scratch directory is kept and its
+path printed (under ~/.local/tmp per the repo hygiene rules).
+
+Paths resolve from the meta root; overrides (as hc800-mf-demo/run.py):
+HC800_EMULATOR, HC800_FW, HC800_FONT, HC800_DISK, ML8_BIN.
+
+Usage: python3 ml8/tools/smoke.py
+"""
+import json
+import lzma
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))          # ml8/tools
+ML8ROOT = os.path.dirname(HERE)                            # ml8/
+ROOT = os.path.dirname(ML8ROOT)                            # meta root
+
+EMU = os.environ.get("HC800_EMULATOR",
+    os.path.join(ROOT, "emulator", "_build", "default", "hc800emulator.exe"))
+FW = os.environ.get("HC800_FW", os.path.join(ROOT, "hc800", "firmware"))
+BOOT = os.path.join(FW, "_image_", "boot.bin")
+KERNEL = os.path.join(FW, "_image_", "kernel.bin")
+FONT = os.environ.get("HC800_FONT", os.path.join(ROOT, "hc800", "data", "font.bin"))
+DISK = os.environ.get("HC800_DISK",
+    os.path.join(ROOT, "sdcc", "support", "regression", "ports", "rc8", "disk-base.img.xz"))
+MCOPY = shutil.which("mcopy") or "mcopy"
+ML8 = os.environ.get("ML8_BIN", os.path.join(ML8ROOT, "target", "debug", "ml8"))
+MOTOR = shutil.which("motorrc8")
+XLINK = shutil.which("xlink")
+
+SRC = os.path.join(HERE, "smoke")
+
+CHUNK = 2_000_000          # instructions per poll slice
+BOOT_BUDGET = 120          # slices before the first Ready.
+RUN_BUDGET = 600           # slices for a program itself
+
+# (source, NP name on the volume, heap flag)
+PROGRAMS = [
+    ("compute.ml8",  "COMPUTE.NP", None),
+    ("dirty_a.ml8",  "DIRTYA.NP",  None),
+    ("compute.ml8",  "COMPUTE.NP", None),   # the post-dirty rerun
+    ("trap_div.ml8", "TRAPD.NP",   None),
+    ("trap_sys.ml8", "TRAPS.NP",   None),
+    ("trap_oom.ml8", "TRAPO.NP",   "--heap 512"),
+]
+
+# What each run must show on the UART capture (exact bytes; None = the
+# delta must be empty) and the string the screen must carry after the echo
+# (None = no screen expectation).
+EXPECT = {
+    0: ("OK", "OK"),
+    1: (None, None),    # dirty_a: exits silently
+    2: ("OK", "OK"),    # post-dirty rerun
+    3: ("ml8: division by zero\n", None),
+    4: ("ml8: invalid syscall\n", None),
+    5: ("ml8: out of memory\n", None),
+}
+
+
+class Dbg:
+    """The emulator's debug socket: JSON commands, one per line; `event`
+    records are skipped (as in hc800-mf-demo/run.py)."""
+
+    def __init__(self, sock):
+        self.f = sock.makefile("rwb")
+
+    def cmd(self, o):
+        while True:
+            self.f.write(json.dumps(o).encode() + b"\n")
+            self.f.flush()
+            while True:
+                r = json.loads(self.f.readline())
+                if "event" not in r:
+                    return r
+
+    def screen(self):
+        return [ln.rstrip() for ln in self.cmd({"cmd": "screen"})["result"]["lines"] if ln.strip()]
+
+    def type(self, text):
+        for ch in text:
+            while True:
+                r = self.cmd({"cmd": "key", "code": ch})
+                if r.get("result", {}).get("accepted"):
+                    break
+                self.cmd({"cmd": "cont", "max": CHUNK})
+            self.cmd({"cmd": "cont", "max": 100_000})
+
+
+def check_prereqs():
+    missing = [p for p in (EMU, BOOT, KERNEL, FONT, DISK, ML8) if not os.path.exists(p)]
+    for tool, name in ((MOTOR, "motorrc8"), (XLINK, "xlink")):
+        if tool is None:
+            missing.append(name + " (not on PATH)")
+    if shutil.which(MCOPY) is None:
+        missing.append("mcopy (mtools)")
+    for f in os.listdir(SRC):
+        if f.endswith(".ml8") and f not in [p[0] for p in PROGRAMS]:
+            print("--- NOTE: unrun smoke source %s" % f)
+    if missing:
+        print("--- missing prerequisite(s): " + ", ".join(missing))
+        return False
+    return True
+
+
+def materialise_disk(dst):
+    with open(DISK, "rb") as fin:
+        data = fin.read()
+    if DISK.endswith(".xz"):
+        data = lzma.decompress(data)
+    with open(dst, "wb") as fout:
+        fout.write(data)
+
+
+def build(td):
+    """Emit + assemble + link every program into td/build. Returns
+    {np_name: bin_path} (first build wins — repeats reuse the NP)."""
+    bdir = os.path.join(td, "build")
+    os.makedirs(bdir, exist_ok=True)
+    out = {}
+    for src, np, heap in PROGRAMS:
+        if np in out:
+            continue
+        stem = src[:-4]
+        asm = os.path.join(bdir, stem + ".asm")
+        obj = os.path.join(bdir, stem + ".o")
+        binp = os.path.join(bdir, stem + ".bin")
+        cmd = [ML8, "--emit-asm", os.path.join(SRC, src), "-o", asm]
+        if heap:
+            cmd += heap.split()
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        if r.returncode != 0:
+            print("--- ml8 failed on %s: %s" % (src, r.stderr.strip()))
+            return None
+        r = subprocess.run([MOTOR, "-o", obj, asm], capture_output=True, text=True,
+                           cwd=bdir, timeout=120)
+        if r.returncode != 0:
+            print("--- motorrc8 failed on %s: %s" % (src, r.stderr.strip()))
+            return None
+        r = subprocess.run([XLINK, "-chc8s", "-fhc800", "-sEntry",
+                            "-m", stem + ".map", "-o", stem + ".bin", stem + ".o"],
+                           capture_output=True, text=True, cwd=bdir, timeout=120)
+        if r.returncode != 0 or not os.path.exists(binp):
+            print("--- xlink failed on %s: %s" % (src, r.stderr.strip()))
+            return None
+        out[np] = binp
+        print("--- built %s -> %s (%d bytes)" % (src, np, os.path.getsize(binp)))
+    return out
+
+
+def run():
+    td = tempfile.mkdtemp(prefix="ml8-smoke-", dir=os.path.expanduser("~/.local/tmp"))
+    uartdir = os.path.join(td, "uart")
+    os.makedirs(uartdir, exist_ok=True)
+    uart_out = os.path.join(td, "uart_out.txt")
+    for src, dst in ((BOOT, "boot.bin"), (KERNEL, "kernel.bin"), (FONT, "font.bin")):
+        shutil.copy(src, os.path.join(td, dst))
+    materialise_disk(os.path.join(td, "run.img"))
+
+    built = build(td)
+    if built is None:
+        return 2
+    # Copy the NPs onto the volume under their 8.3 names.
+    for np, binp in built.items():
+        stage = os.path.join(td, np)
+        shutil.copy(binp, stage)
+        subprocess.run([MCOPY, "-s", "-o", "-i", os.path.join(td, "run.img"),
+                        stage, "::" + np], check=True, cwd=td,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+
+    # Launch: headless + fast + debug port; -u enables the UART file host
+    # (KDebugCharacterOut characters → emulator stdout → uart_out).
+    sock = None
+    proc = None
+    uart_f = open(uart_out, "wb")
+    for _ in range(6):
+        probe = socket.socket()
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+        proc = subprocess.Popen(
+            [EMU, "--headless", "--fast", "--dbg-port", str(port), "-u", uartdir,
+             "boot.bin", "kernel.bin", "font.bin", "run.img"],
+            cwd=td, stdout=uart_f, stderr=subprocess.PIPE)
+        for _ in range(50):
+            if proc.poll() is not None:
+                break
+            try:
+                sock = socket.create_connection(("127.0.0.1", port), 0.2)
+                break
+            except OSError:
+                time.sleep(0.1)
+        if sock:
+            break
+        proc.terminate()
+    if not sock:
+        print("--- FAIL: emulator/debug socket did not come up")
+        err = proc.stderr.read().decode(errors="replace") if proc.stderr else ""
+        print(err[-2000:])
+        return 1
+    sock.settimeout(180)
+    d = Dbg(sock)
+
+    failures = []
+    try:
+        # Wait for the kernel's first Ready prompt. The boot ROM may stop
+        # at its UART-host menu ("Kernel in memory OK, check UART host /
+        # Press U to load kernel over UART / Press any other key to use
+        # kernel in memory") — answer it with a plain keypress so the
+        # in-memory kernel boots (the -u file host needs no U-load).
+        booted = False
+        answered = False
+        for _ in range(BOOT_BUDGET):
+            d.cmd({"cmd": "cont", "max": CHUNK})
+            scr = d.screen()
+            if any("Ready." in ln for ln in scr):
+                booted = True
+                break
+            if not answered and any("Press" in ln for ln in scr):
+                d.type(" ")
+                answered = True
+        if not booted:
+            print("--- FAIL: kernel never reached Ready.")
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            err = proc.stderr.read().decode(errors="replace")
+            if err.strip():
+                print(err[-1500:])
+            return 1
+        print("--- kernel booted to Ready.")
+
+        for i, (src, np, _heap) in enumerate(PROGRAMS):
+            want_uart, want_screen = EXPECT[i]
+            before_uart = os.path.getsize(uart_out)
+            d.type(np + "\n")
+            slice_max = CHUNK
+            finished = False
+            lines = []
+            pinned = 0
+            last_pc = None
+            kern = 0
+            for _ in range(RUN_BUDGET):
+                d.cmd({"cmd": "cont", "max": slice_max})
+                cur = d.screen()
+                echo = next((j for j, ln in reversed(list(enumerate(cur)))
+                             if ln.strip().upper() == np.upper()), None)
+                if echo is not None and any("Ready." in ln and np.upper() not in ln.upper()
+                                            for ln in cur[echo + 1:]):
+                    lines = cur[echo:]
+                    finished = True
+                    break
+                where = d.cmd({"cmd": "where"})["result"]
+                if echo is None and where.get("bank") == 0x01 and cur != lines \
+                        and any("Ready." in ln for ln in cur[-6:]):
+                    kern += 1
+                    if kern >= (2 if slice_max == CHUNK else 6):
+                        lines = cur
+                        finished = True
+                        break
+                else:
+                    kern = 0
+                pc = where["pc"]
+                pinned = pinned + 1 if pc == last_pc else 0
+                last_pc = pc
+                if pinned >= 8:
+                    lines = cur
+                    break
+                lines = cur
+                if slice_max == CHUNK and _ > 40:
+                    slice_max = CHUNK // 20   # the rc8-emu.py race guard
+            uart_f.flush()
+            with open(uart_out, "rb") as f:
+                f.seek(before_uart)
+                delta = f.read().decode(errors="replace")
+            print("--- run %d: %s" % (i, np))
+            print("    screen after echo: %r" % (" | ".join(lines),))
+            print("    UART delta: %r" % (delta,))
+            if not finished:
+                failures.append("%s: no fresh Ready. observed (abnormal end)" % np)
+                continue
+            if want_uart is not None:
+                if delta != want_uart:
+                    failures.append("%s: UART %r != expected %r" % (np, delta, want_uart))
+            elif delta != "":
+                failures.append("%s: unexpected UART output %r" % (np, delta))
+            if want_screen:
+                joined = " ".join(lines)
+                if want_screen not in joined:
+                    failures.append("%s: screen missing %r: %r" % (np, want_screen, joined))
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        uart_f.close()
+        sock.close()
+
+    # Hygiene: no stale emulator instances may survive (AGENTS.md).
+    ps = subprocess.run(["ps", "-eo", "comm"], capture_output=True, text=True).stdout
+    stale = sum(1 for ln in ps.splitlines() if ln.strip() == "hc800emulator.exe"
+                or ln.strip() == "hc800emulator")
+    print("--- emulator processes still running: %d" % stale)
+    print("--- scratch kept at: %s" % td)
+
+    if failures:
+        print("--- SMOKE FAILURES:")
+        for f in failures:
+            print("    " + f)
+        return 1
+    print("--- SMOKE PASS: all %d runs met their expectations." % len(PROGRAMS))
+    return 0
+
+
+def main():
+    os.makedirs(os.path.expanduser("~/.local/tmp"), exist_ok=True)
+    if not check_prereqs():
+        return 2
+    return run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

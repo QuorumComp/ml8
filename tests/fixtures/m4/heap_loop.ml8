@@ -1,0 +1,2 @@
+let rec rep n l = if n = 0 then l else rep (n - 1) (n :: l)
+let main = fun () -> let a = rep 5 [] in ()
