@@ -1,0 +1,64 @@
+(* Positive fixture: layout corners — tabs, comments, dedents, arm columns,
+   suspension, explicit in. *)
+
+(* tab-indented block: one tab = column 8 *)
+let tabbed v =
+	let doubled = v * 2
+	doubled + v
+
+(* blank and comment-only lines are ignored *)
+let spaced v =
+
+    (* leading comment *)
+    let a = v
+
+    let b = a + 1
+
+    (* trailing comment below is on a code line *)
+    b + 1  (* tail *)
+
+(* nested dedent chain *)
+let deep v =
+    if v then
+        let w =
+            v + 1
+        w
+    else
+        0
+
+(* multi-arm match, aligned next-line arms at the first arm's column *)
+let arms v =
+    match v with
+    | 0 ->
+        let q = 1
+        q
+    | 1 -> "one"
+    | _ ->
+        match v with
+        | 2 -> "two"
+        | _ -> "many"
+
+(* parenthesised forms suspend layout — equivalent explicit forms dump
+   identically to their one-line counterparts *)
+let suspended =
+    (f g
+     h)
+
+let in_parens_multiline x =
+    (let twice = x + x in
+     twice * 2)
+
+let in_one_line x = (let twice = x + x in twice * 2)
+
+(* same-line RHS continuation at deeper columns *)
+let cont v = v
+    + 1
+    * 2
+
+(* dedent closes blocks; the next declaration follows at column 0 *)
+let closes v =
+    let inner =
+        v
+    inner
+
+let after = 5

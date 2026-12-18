@@ -1,0 +1,8 @@
+(* NEG: the `else` binds the INNER if (nearest unmatched if); the outer
+   if is then missing its else. *)
+let f c1 c2 =
+    if c1 then
+        if c2 then
+            1
+        else
+            2

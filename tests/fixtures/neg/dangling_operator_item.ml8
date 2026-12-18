@@ -1,0 +1,5 @@
+(* NEG: a continuation must be deeper than the block column; a line at the
+   block column starting with an operator is a new (invalid) item. *)
+let f =
+    g
+    + 1

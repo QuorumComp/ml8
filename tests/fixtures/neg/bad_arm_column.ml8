@@ -1,0 +1,6 @@
+(* NEG: a line-starting `|` at an inconsistent column is a syntax error
+   (layout-level rule, brief §4). *)
+let f x =
+    match x with
+    | 0 -> "zero"
+     | 1 -> "one"

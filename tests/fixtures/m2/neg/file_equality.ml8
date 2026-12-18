@@ -1,0 +1,3 @@
+let f p = match File.open p with
+    | Ok fh -> fh = fh
+    | Error _ -> false

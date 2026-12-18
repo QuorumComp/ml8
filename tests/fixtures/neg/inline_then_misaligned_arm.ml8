@@ -1,0 +1,5 @@
+(* NEG: the first arm sits on the `with` line, so its textual column
+   governs; the line-starting `|` below does not align with it. *)
+let f n =
+    match n with | 0 -> "zero"
+    | _ -> "many"

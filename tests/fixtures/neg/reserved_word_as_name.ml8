@@ -1,0 +1,2 @@
+(* NEG: reserved words are not identifiers. *)
+let let = 1

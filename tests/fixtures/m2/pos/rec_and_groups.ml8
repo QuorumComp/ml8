@@ -1,0 +1,21 @@
+(* M2 positive fixture: rec groups, type … and … groups, parametric types. *)
+
+type tree 'a = Leaf | Node of 'a * tree 'a
+
+type a = A of b and b = B of i8 | C
+
+let rec depth t =
+    match t with
+    | Leaf -> 0
+    | Node (_, r) -> 1 + depth r
+
+let rec even n = if n = 0 then true else odd (n - 1)
+and odd n = if n = 0 then false else even (n - 1)
+
+let rec fact n = if n = 0 then 1 else n * fact (n - 1)
+
+let boxed = Node (5, Node (6, Leaf))
+
+let rec annotated : i8 -> i8 = fun x -> x + 1
+
+let main = fun () -> ()

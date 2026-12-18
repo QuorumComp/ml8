@@ -1,0 +1,2 @@
+let f (x : later) = x
+type later = L

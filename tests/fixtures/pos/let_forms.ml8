@@ -1,0 +1,23 @@
+(* Positive fixture: declaration forms — brief §4. *)
+
+let x = 42
+let y : i8 = 7
+let add a b = a + b
+let curried a = fun b -> a + b
+let tuple_param (p, q) = p + q
+let annotated_param (n : i8) = n
+let mutable counter : i8 = 0
+let mutable buffer_name : string = "buf"
+
+let rec evn n = if n = 0 then true else odd (n - 1)
+and odd n = if n = 0 then false else evn (n - 1)
+
+type shape = Circle of i8 | Rect of i8 * string
+type box 'a = Box of 'a
+type pair 'a 'b = Pair of 'a * 'b and other 'c = Other of 'c
+type unitlike = None | Some of unitlike
+
+extern jsqrt : i8 -> i8
+extern sys_write : u8 -> u16 -> unit
+
+let rec fact n = if n = 0 then 1 else n * fact (n - 1)

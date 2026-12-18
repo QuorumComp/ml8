@@ -1,0 +1,2 @@
+(* NEG: string literal runs past end of file. *)
+let s = "abc

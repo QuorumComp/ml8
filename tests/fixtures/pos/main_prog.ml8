@@ -1,0 +1,34 @@
+(* Positive fixture: a small realistic v1-shaped program — the kinds of
+   declarations real stdlib/application code uses. *)
+
+type sys_error = Protocol | Timeout | NotAvailable | Format | TooLarge | Other of u8
+
+type result 'a 'e = Ok of 'a | Error of 'e
+
+let rec sum_list xs =
+    match xs with
+    | [] -> 0
+    | head :: tail -> head + sum_list tail
+
+let rec length_list xs =
+    match xs with
+    | [] -> 0
+    | _ :: tail -> 1 + length_list tail
+
+let clamp v lo hi =
+    if v < lo then lo
+    elif v > hi then hi
+    else v
+
+let describe_error e =
+    match e with
+    | Protocol -> "protocol"
+    | Timeout -> "timeout"
+    | NotAvailable -> "not available"
+    | Format -> "format"
+    | TooLarge -> "too large"
+    | Other n -> "other"
+
+(* The unit literal pattern `()` (M1 follow-up ratification) makes `main`'s
+   shape explicit: main : unit -> unit. *)
+let main = fun () -> Print.string "hello"

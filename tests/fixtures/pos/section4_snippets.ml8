@@ -1,0 +1,24 @@
+(* Positive fixture: the four normative layout examples of DESIGN-BRIEF §4. *)
+
+(* let-block: the block column is 4 (first token after "=");
+   the line at column 4 is the final expression *)
+let area w h =
+    let w2 = i8_to_i16 w
+    let h2 = i8_to_i16 h
+    w2 * h2
+
+(* match: each "|" at column 4 starts the next arm; the wildcard is
+   required because the integer domain is not enumerable *)
+let describe code =
+    match code with
+    | 0 -> "idle"
+    | 1 -> "busy"
+    | _ -> "other"
+
+(* match arms: several arms on one line are legal *)
+let label n = match n with | 0 -> "zero" | _ -> "many"
+
+(* explicit "in" stays legal inside parentheses *)
+let scale x =
+    (let twice = x + x in
+     twice * 2)

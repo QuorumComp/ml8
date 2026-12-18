@@ -1,0 +1,43 @@
+(* Positive fixture: M1 follow-up ratifications — unit literal patterns `()`
+   and negative integer literal patterns `-N` in both pattern dialects
+   (match arms and parameters), plus the expression-level/greedy-tail
+   surface (documented in DESIGN-BRIEF §4). *)
+
+let unit_param () = 0
+let unit_then x = fun () -> x
+let neg_pat n =
+    match n with
+    | -1 -> "minus one"
+    | -128 -> "i8 min"
+    | 0 -> "zero"
+    | _ -> "other"
+let unit_arm u =
+    match u with
+    | () -> "unit"
+let ctor_with_unit o =
+    match o with
+    | Some () -> "some unit"
+    | None -> "none"
+let tuple_with_unit t =
+    match t with
+    | ((), x) -> x
+    | (x, ()) -> x
+let list_with_unit l =
+    match l with
+    | [] -> 0
+    | () :: _ -> 1
+    | _ :: rest -> 2
+let annotated_neg n =
+    match n with
+    | (-1 : i8) -> "annotated minus one"
+    | _ -> "other"
+let as_with_unit l =
+    match l with
+    | [] as all -> 0
+    | _ -> 1
+(* Expression-level forms (TopE) as greedy tails: a trailing `;` attaches
+   to the innermost tail — `if c then a else b; d` is `if c then a else (b; d)`. *)
+let greedy_tail c a b d = if c then a else b; d
+let greedy_fun x e1 e2 = fun y -> e1; e2
+(* A bare expression-level form as an operator operand needs parentheses. *)
+let paren_op c = (if c then 1 else 2) + 3

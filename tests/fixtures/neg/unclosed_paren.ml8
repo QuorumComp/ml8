@@ -1,0 +1,2 @@
+(* NEG: unbalanced parenthesis. *)
+let f = (g x

@@ -1,0 +1,3 @@
+(* NEG: a match needs at least one arm. *)
+let f x =
+    match x with

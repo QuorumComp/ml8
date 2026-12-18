@@ -1,0 +1,2 @@
+(* NEG: comparisons are non-associative — `a = b = c` is a syntax error. *)
+let f a b c = a = b = c

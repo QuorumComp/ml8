@@ -1,0 +1,4 @@
+(let area (var w) (var h) (block (let w2 (app (var i8_to_i16) (var w))) (let h2 (app (var i8_to_i16) (var h))) (* (var w2) (var h2))))
+(let describe (var code) (block (match (var code) (arm (int 0) (str "idle")) (arm (int 1) (str "busy")) (arm (wild) (str "other")))))
+(let label (var n) (match (var n) (arm (int 0) (str "zero")) (arm (wild) (str "many"))))
+(let scale (var x) (block (let-in (let twice (+ (var x) (var x))) (* (var twice) (int 2)))))

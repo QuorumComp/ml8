@@ -1,0 +1,25 @@
+(* M2 positive fixture: compiler-provided namespace resolution (§5 signatures). *)
+
+let mapped = List.map i8_to_u8 [1; 2; 3]
+let folded = List.fold_left (fun acc x -> acc + x) 0 [1; 2; 3]
+let len = List.length [1; 2; 3]
+let nthed = List.nth [10; 20] 1
+let found = List.find (fun x -> x > 0) [1; 2]
+let omap = Option.map i8_to_u8 (Some 1)
+let odef = Option.default 0 None
+let rmap = Result.map i8_to_u8 (Ok 1)
+let rok = Result.is_ok (Ok 1)
+let slen = String.length "abc"
+let sget = String.get "abc" 0
+let sconcat = String.concat "a" "b"
+let scmp = String.compare "a" "b"
+let bcreate = Bytes.create 4
+let bset = Bytes.set bcreate 0 7
+let cu8 = Char.to_u8 'a'
+let cbool = Char.is_digit '5'
+let p = raw.peek8 4096
+let q = raw.addr_of bcreate
+let cmd = Sys.command_line ()
+let kv = Sys.kernel_version ()
+
+let main = fun () -> ()

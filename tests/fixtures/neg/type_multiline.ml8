@@ -1,0 +1,7 @@
+(* NEG (documented restriction): the brief's ADT surface is single-line
+   (`type t = A | B of i8 * string`); a line-ending `=` after `type …`
+   opens a layout block, which the grammar rejects. Multi-line ADT
+   listings are not part of the v1 surface. *)
+type t =
+    | A
+    | B of i8

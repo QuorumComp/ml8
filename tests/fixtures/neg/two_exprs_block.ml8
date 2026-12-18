@@ -1,0 +1,5 @@
+(* NEG: a block is bindings followed by ONE final expression — two bare
+   expressions at the block column cannot sit adjacent. *)
+let f =
+    g
+    h

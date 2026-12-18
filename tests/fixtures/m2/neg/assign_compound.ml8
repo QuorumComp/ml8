@@ -1,0 +1,2 @@
+let mutable g : i8 -> i8 = fun x -> x
+let f = (g 1) <- 2

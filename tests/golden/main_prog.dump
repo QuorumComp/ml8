@@ -1,0 +1,7 @@
+(type (decl sys_error (ctor Protocol) | (ctor Timeout) | (ctor NotAvailable) | (ctor Format) | (ctor TooLarge) | (ctor Other of (con u8))))
+(type (decl result 'a 'e (ctor Ok of (var a)) | (ctor Error of (var e))))
+(let-rec (let sum_list (var xs) (block (match (var xs) (arm (list) (int 0)) (arm (:: (var head) (var tail)) (+ (var head) (app (var sum_list) (var tail))))))))
+(let-rec (let length_list (var xs) (block (match (var xs) (arm (list) (int 0)) (arm (:: (wild) (var tail)) (+ (int 1) (app (var length_list) (var tail))))))))
+(let clamp (var v) (var lo) (var hi) (block (if (< (var v) (var lo)) (var lo) (elif (> (var v) (var hi)) (var hi)) (else (var v)))))
+(let describe_error (var e) (block (match (var e) (arm (ctor Protocol) (str "protocol")) (arm (ctor Timeout) (str "timeout")) (arm (ctor NotAvailable) (str "not available")) (arm (ctor Format) (str "format")) (arm (ctor TooLarge) (str "too large")) (arm (ctor Other (var n)) (str "other")))))
+(let main (fun (unit) (app (qual Print.string) (str "hello"))))

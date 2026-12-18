@@ -1,0 +1,4 @@
+(* NEG: assignment is non-associative — `g <- h <- e` is a syntax error. *)
+let mutable g : i8 = 0
+let mutable h : i8 = 0
+let f = g <- h <- 1

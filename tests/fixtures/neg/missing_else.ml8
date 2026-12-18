@@ -1,0 +1,2 @@
+(* NEG: `else` is mandatory — `if` is an expression. *)
+let f c = if c then 1

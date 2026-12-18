@@ -1,0 +1,3 @@
+(* NEG: a string literal may not contain a newline. *)
+let s = "abc
+def"

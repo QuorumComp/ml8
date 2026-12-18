@@ -1,0 +1,19 @@
+[package]
+name = "ml8"
+version = "0.1.0"
+edition = "2021"
+description = "ml8 — a statically typed ML-family language for the RC800 (frontend + typechecker, milestones M1–M2)"
+
+[lib]
+name = "ml8"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ml8"
+path = "src/main.rs"
+
+[build-dependencies]
+lalrpop = "0.23.2"
+
+[dependencies]
+lalrpop-util = "0.23.2"

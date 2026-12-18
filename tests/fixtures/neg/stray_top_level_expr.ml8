@@ -1,0 +1,3 @@
+(* NEG: top level holds declarations only. *)
+let x = 1
+x + 2

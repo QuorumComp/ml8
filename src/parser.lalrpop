@@ -1,0 +1,675 @@
+// ml8 v1 grammar (IMPLEMENTATION-PLAN M1 task 6; DESIGN-BRIEF §4).
+//
+// Precedence ladder (brief §4, tightest to loosest), each level a named
+// nonterminal so the ladder is explicit and LALR(1)-clean without
+// precedence attributes:
+//
+//   1. application (atom arguments)        AppE
+//   2. prefix `-` / `not`                  PrefixE   (+ if/match/fun forms)
+//   3. * / mod land lor lxor lsl lsr asr   MulE      (left)
+//   4. + -                                 AddE      (left)
+//   5. ::                                  ConsE     (right)
+//   6. = <> < <= > >=                      CmpE      (NON-associative:
+//                                          exactly one comparison;
+//                                          `a = b = c` is a syntax error)
+//   7. &&                                  AndE      (right)
+//   8. ||                                  OrE       (right)
+//   9. |>                                  PipeE     (left)
+//  10. <-                                  AssignE   (NON-associative:
+//                                          `g <- h <- e` is a syntax error)
+//  11. ;                                   SeqE      (left, lowest)
+//
+// Layout markers from src/layout.rs are ordinary terminals here:
+// `BlkOpen … BlkClose` wraps a block body (bindings* expression),
+// `ItemBreak` separates block items (preventing an item from absorbing
+// the next item's first atom), `ArmsClose` optionally ends a match arm
+// region.
+//
+// Patterns exist in two dialects because whitespace-separated parameter
+// lists would otherwise be ambiguous: `Ctor PatAtom` (greedy constructor
+// application) collides with two consecutive parameters. Match-pattern
+// positions (MPat*) allow the greedy application form; parameter positions
+// (PPat, used by `let`/`fun`) allow bare constructor patterns but an
+// application must be parenthesised: `let f (Some x) = …`. Both readings
+// are reported to the Director as pinned disambiguations.
+
+use crate::ast::*;
+use crate::lexer::Tok;
+use crate::span::Span;
+use std::convert::Infallible;
+use std::iter::once;
+
+grammar<'input>;
+
+extern {
+    type Location = usize;
+    type Error = Infallible;
+    enum Tok<'input> {
+        // keywords
+        "let" => Tok::Let,
+        "rec" => Tok::Rec,
+        "and" => Tok::And,
+        "in" => Tok::In,
+        "type" => Tok::Type,
+        "of" => Tok::Of,
+        "mutable" => Tok::Mutable,
+        "extern" => Tok::Extern,
+        "fun" => Tok::Fun,
+        "match" => Tok::Match,
+        "with" => Tok::With,
+        "if" => Tok::If,
+        "then" => Tok::Then,
+        "elif" => Tok::Elif,
+        "else" => Tok::Else,
+        "as" => Tok::As,
+        "not" => Tok::Not,
+        "mod" => Tok::Mod,
+        "land" => Tok::Land,
+        "lor" => Tok::Lor,
+        "lxor" => Tok::Lxor,
+        "lsl" => Tok::Lsl,
+        "lsr" => Tok::Lsr,
+        "asr" => Tok::Asr,
+        "true" => Tok::True,
+        "false" => Tok::False,
+
+        // operators / punctuation
+        "+" => Tok::Plus,
+        "-" => Tok::Minus,
+        "*" => Tok::Star,
+        "/" => Tok::Slash,
+        "<-" => Tok::AssignOp,
+        "->" => Tok::Arrow,
+        "|>" => Tok::PipeGt,
+        "::" => Tok::ColonColon,
+        ":" => Tok::Colon,
+        "&&" => Tok::AmpAmp,
+        "||" => Tok::PipePipe,
+        "|" => Tok::Pipe,
+        "=" => Tok::Eq,
+        "<>" => Tok::Ne,
+        "<" => Tok::Lt,
+        "<=" => Tok::Le,
+        ">" => Tok::Gt,
+        ">=" => Tok::Ge,
+        ";" => Tok::Semi,
+        "," => Tok::Comma,
+        "." => Tok::Dot,
+        "(" => Tok::LParen,
+        ")" => Tok::RParen,
+        "[" => Tok::LBrack,
+        "]" => Tok::RBrack,
+        "_" => Tok::Underscore,
+
+        // literals / identifiers (payload-carrying terminals)
+        "IntLit" => Tok::IntLit(<&'input str>),
+        "StrLit" => Tok::StrLit(<Vec<u8>>),
+        "CharLit" => Tok::CharLit(<u8>),
+        "Ident" => Tok::Ident(<&'input str>),
+        "Ctor" => Tok::Ctor(<&'input str>),
+        "TyVar" => Tok::TyVar(<&'input str>),
+
+        // layout markers (synthetic; produced by the layout pass)
+        "BlkOpen" => Tok::BlkOpen,
+        "BlkClose" => Tok::BlkClose,
+        "ItemBreak" => Tok::ItemBreak,
+        "ArmsClose" => Tok::ArmsClose,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Program / declarations
+// ---------------------------------------------------------------------------
+
+pub Program: Program = <ds:(<Decl>)*> => ds;
+
+Decl: Decl = {
+    <b:Bind> => Decl::Let(b),
+
+    <lo:@L> "let" "rec" <first:RecMember> <rest:( "and" <RecMember> )*> <hi:@R> => {
+        let mut members = vec![first];
+        members.extend(rest);
+        Decl::LetRec { members, span: Span::new(lo, hi) }
+    },
+
+    <lo:@L> "type" <first:TDef> <rest:( "and" <TDef> )*> <hi:@R> => {
+        let mut decls = vec![first];
+        decls.extend(rest);
+        Decl::Type { decls, span: Span::new(lo, hi) }
+    },
+
+    <lo:@L> "extern" <n:"Ident"> ":" <t:Type> <hi:@R> => Decl::Extern {
+        name: n.to_string(),
+        ty: Box::new(t),
+        span: Span::new(lo, hi),
+    },
+};
+
+// `let [mutable] name … = site`. Four disjoint shapes (the `mutable` flag
+// is inlined — an epsilon nonterminal here merged into the expression-start
+// state and produced shift/reduce conflicts):
+// - annotated forms carry no parameter list (an annotated function
+//   abbreviation is not part of the brief's surface, and allowing one would
+//   collide with postfix type application);
+// - a `mutable` binding through the plain (unannotated) shape is missing
+//   its required annotation — an M2 diagnostic, not a parser error.
+Bind: LetBinding = {
+    <lo:@L> "let" "mutable" <nlo:@L> <n:"Ident"> <nhi:@R> ":" <t:Type> "=" <rhs:Site> <hi:@R>
+    => LetBinding {
+        mutable: true,
+        name: n.to_string(),
+        name_span: Span::new(nlo, nhi),
+        params: vec![],
+        annotation: Some(Box::new(t)),
+        rhs: *rhs,
+        span: Span::new(lo, hi),
+    },
+
+    <lo:@L> "let" "mutable" <nlo:@L> <n:"Ident"> <nhi:@R> <ps:(<PPat>)*> "=" <rhs:Site> <hi:@R>
+    => LetBinding {
+        mutable: true,
+        name: n.to_string(),
+        name_span: Span::new(nlo, nhi),
+        params: ps,
+        annotation: None,
+        rhs: *rhs,
+        span: Span::new(lo, hi),
+    },
+
+    <lo:@L> "let" <nlo:@L> <n:"Ident"> <nhi:@R> ":" <t:Type> "=" <rhs:Site> <hi:@R>
+    => LetBinding {
+        mutable: false,
+        name: n.to_string(),
+        name_span: Span::new(nlo, nhi),
+        params: vec![],
+        annotation: Some(Box::new(t)),
+        rhs: *rhs,
+        span: Span::new(lo, hi),
+    },
+
+    <lo:@L> "let" <nlo:@L> <n:"Ident"> <nhi:@R> <ps:(<PPat>)*> "=" <rhs:Site> <hi:@R>
+    => LetBinding {
+        mutable: false,
+        name: n.to_string(),
+        name_span: Span::new(nlo, nhi),
+        params: ps,
+        annotation: None,
+        rhs: *rhs,
+        span: Span::new(lo, hi),
+    },
+};
+
+// A `let rec … and …` group member: no `let`/`mutable` keywords of its own;
+// otherwise the same two shapes as `Bind` (M2 enforces functions-only).
+RecMember: LetBinding = {
+    <lo:@L> <nlo:@L> <n:"Ident"> <nhi:@R> ":" <t:Type> "=" <rhs:Site> <hi:@R>
+    => LetBinding {
+        mutable: false,
+        name: n.to_string(),
+        name_span: Span::new(nlo, nhi),
+        params: vec![],
+        annotation: Some(Box::new(t)),
+        rhs: *rhs,
+        span: Span::new(lo, hi),
+    },
+
+    <lo:@L> <nlo:@L> <n:"Ident"> <nhi:@R> <ps:(<PPat>)*> "=" <rhs:Site> <hi:@R>
+    => LetBinding {
+        mutable: false,
+        name: n.to_string(),
+        name_span: Span::new(nlo, nhi),
+        params: ps,
+        annotation: None,
+        rhs: *rhs,
+        span: Span::new(lo, hi),
+    },
+};
+
+// ---------------------------------------------------------------------------
+// Type declarations
+// ---------------------------------------------------------------------------
+
+TDef: TypeDecl = {
+    <lo:@L>
+    <nlo:@L> <n:"Ident"> <nhi:@R>
+    <tv:(<TyVarSpanned>)*>
+    "=" <ctors:CtorDefs>
+    <hi:@R>
+    => TypeDecl {
+        name: n.to_string(),
+        name_span: Span::new(nlo, nhi),
+        tyvars: tv,
+        ctors,
+        span: Span::new(lo, hi),
+    },
+};
+
+// One type variable with its span (named captures are not allowed inside
+// repeated groups, so the capture lives in its own nonterminal).
+TyVarSpanned: (String, Span) = <lo:@L> <v:"TyVar"> <hi:@R> => (v.to_string(), Span::new(lo, hi));
+
+CtorDefs: Vec<CtorDef> = <first:CtorDef> <rest:( "|" <CtorDef> )*> => {
+    let mut v = vec![first];
+    v.extend(rest);
+    v
+};
+
+CtorDef: CtorDef = {
+    <lo:@L> <c:"Ctor"> <nhi:@R> => CtorDef {
+        name: c.to_string(),
+        name_span: Span::new(lo, nhi),
+        fields: vec![],
+        span: Span::new(lo, nhi),
+    },
+    <lo:@L> <c:"Ctor"> <nhi:@R> "of" <t:Type> <hi:@R> => {
+        // Tuple-style fields: `B of i8 * string` splits the tuple type.
+        let fields = match t {
+            Type::Tuple { items, .. } => items,
+            other => vec![other],
+        };
+        CtorDef {
+            name: c.to_string(),
+            name_span: Span::new(lo, nhi),
+            fields,
+            span: Span::new(lo, hi),
+        }
+    },
+};
+
+// ---------------------------------------------------------------------------
+// Types: postfix application, tuples, functions, parens, type variables
+// ---------------------------------------------------------------------------
+
+Type: Type = {
+    <lo:@L> <t:TupleType> "->" <r:Type> <hi:@R> => Type::Fun {
+        arg: Box::new(t),
+        res: Box::new(r),
+        span: Span::new(lo, hi),
+    },
+    <t:TupleType> => t,
+};
+
+TupleType: Type = {
+    <lo:@L> <first:AppType> <rest:( "*" <AppType> )*> <hi:@R> => {
+        if rest.is_empty() {
+            first
+        } else {
+            let mut items = vec![first];
+            items.extend(rest);
+            Type::Tuple { items, span: Span::new(lo, hi) }
+        }
+    },
+};
+
+AppType: Type = {
+    <lo:@L> <n:"Ident"> <args:(<TypeAtom>)*> <hi:@R> => Type::Con {
+        name: n.to_string(),
+        args,
+        span: Span::new(lo, hi),
+    },
+    <lo:@L> <v:"TyVar"> <hi:@R> => Type::Var { name: v.to_string(), span: Span::new(lo, hi) },
+    "(" <t:Type> ")" => t,
+};
+
+TypeAtom: Type = {
+    <lo:@L> <n:"Ident"> <hi:@R> => Type::Con { name: n.to_string(), args: vec![], span: Span::new(lo, hi) },
+    <lo:@L> <v:"TyVar"> <hi:@R> => Type::Var { name: v.to_string(), span: Span::new(lo, hi) },
+    "(" <t:Type> ")" => t,
+};
+
+// ---------------------------------------------------------------------------
+// Sites: block-or-expression positions (binding RHS, branches, arm bodies,
+// fun bodies). A layout block is `BlkOpen Body BlkClose`.
+// ---------------------------------------------------------------------------
+
+Site: Box<Expr> = {
+    <lo:@L> "BlkOpen" <b:Body> "BlkClose" <hi:@R> => Box::new(Expr::Block {
+        bindings: b.0,
+        body: b.1,
+        span: Span::new(lo, hi),
+    }),
+    <e:TopE> => e,
+};
+
+// Block body: bindings followed by the final expression. The `ItemBreak`
+// after a binding is MANDATORY (not optional): with an optional break the
+// stream `let x = f (g)` would be ambiguous — application RHS, or binding
+// `x = f` plus `(g)` as the next block item. The layout pass inserts the
+// marker at every real item boundary after a binding (suppressions only
+// happen where a BlkClose or a grammar error results instead), so requiring
+// it here matches every legal stream and kills the ambiguity class.
+Body: (Vec<LetBinding>, Box<Expr>) = {
+    <e:TopE> => (vec![], e),
+    <b:Bind> "ItemBreak" <rest:Body> => {
+        let (mut bs, e) = rest;
+        bs.insert(0, b);
+        (bs, e)
+    },
+};
+
+// ---------------------------------------------------------------------------
+// Expression ladder (loosest level first)
+// ---------------------------------------------------------------------------
+
+// Top level: `let … in …`, `if`, `fun`, `match` — every construct with a
+// greedy tail lives HERE, never inside the operator ladder: at this level
+// nothing may follow a completed construct with an operator or `;`, so
+// `if c then t else e1; e2` / `fun x -> e1; e2` have exactly one reading
+// (the tail absorbs the sequence). Consequence (documented restriction):
+// bare `if`/`fun`/`match` are not operands of binary operators or `;` —
+// parenthesise them there (`x = (if c then 1 else 2)`, `a; (match x with …)`).
+TopE: Box<Expr> = {
+    <lo:@L> <b:Bind> "in" "ItemBreak"? <e:TopE> <hi:@R> => Box::new(Expr::LetIn {
+        binding: Box::new(b),
+        body: e,
+        span: Span::new(lo, hi),
+    }),
+    <lo:@L>
+    "if" <c:TopE> "then" <t:Site>
+    <rest:( "elif" <TopE> "then" <Site> )*>
+    "else" <e:Site>
+    <hi:@R>
+    => Box::new(Expr::If(IfExpr {
+        cond: c,
+        then_branch: t,
+        elifs: rest,
+        else_branch: e,
+        span: Span::new(lo, hi),
+    })),
+    <lo:@L> "fun" <ps:(<PPat>)+> "->" <b:Site> <hi:@R> => Box::new(Expr::Fun {
+        params: ps,
+        body: b,
+        span: Span::new(lo, hi),
+    }),
+    <lo:@L> "match" <scrut:TopE> "with" <arms:(<Arm>)+> "ArmsClose" <hi:@R> => Box::new(Expr::Match {
+        scrutinee: scrut,
+        arms,
+        span: Span::new(lo, hi),
+    }),
+    <s:SeqE> => s,
+};
+
+// 11. sequencing `;` (left).
+SeqE: Box<Expr> = {
+    <lo:@L> <l:SeqE> ";" <r:AssignE> <hi:@R> => Box::new(Expr::Sequence {
+        lhs: l,
+        rhs: r,
+        span: Span::new(lo, hi),
+    }),
+    <a:AssignE> => a,
+};
+
+// 10. assignment `<-` (NON-associative: exactly one; the LHS must be a bare
+// top-level mutable global — M2's check).
+AssignE: Box<Expr> = {
+    <lo:@L> <l:PipeE> "<-" <r:PipeE> <hi:@R> => Box::new(Expr::Assign {
+        target: l,
+        value: r,
+        span: Span::new(lo, hi),
+    }),
+    <p:PipeE> => p,
+};
+
+// 9. `|>` (left).
+PipeE: Box<Expr> = {
+    <lo:@L> <l:PipeE> "|>" <r:OrE> <hi:@R> => Box::new(Expr::Binary {
+        op: BinOp::Pipe,
+        lhs: l,
+        rhs: r,
+        span: Span::new(lo, hi),
+    }),
+    <a:OrE> => a,
+};
+
+// 8. `||` (right).
+OrE: Box<Expr> = {
+    <lo:@L> <l:AndE> "||" <r:OrE> <hi:@R> => Box::new(Expr::Binary {
+        op: BinOp::Or,
+        lhs: l,
+        rhs: r,
+        span: Span::new(lo, hi),
+    }),
+    <a:AndE> => a,
+};
+
+// 7. `&&` (right).
+AndE: Box<Expr> = {
+    <lo:@L> <l:CmpE> "&&" <r:AndE> <hi:@R> => Box::new(Expr::Binary {
+        op: BinOp::And,
+        lhs: l,
+        rhs: r,
+        span: Span::new(lo, hi),
+    }),
+    <a:CmpE> => a,
+};
+
+// 6. comparisons (NON-associative: exactly one; `a = b = c` fails).
+CmpE: Box<Expr> = {
+    <lo:@L> <l:ConsE> <op:CompOp> <r:ConsE> <hi:@R> => Box::new(Expr::Binary {
+        op,
+        lhs: l,
+        rhs: r,
+        span: Span::new(lo, hi),
+    }),
+    <a:ConsE> => a,
+};
+
+CompOp: BinOp = {
+    "=" => BinOp::Eq,
+    "<>" => BinOp::Ne,
+    "<" => BinOp::Lt,
+    "<=" => BinOp::Le,
+    ">" => BinOp::Gt,
+    ">=" => BinOp::Ge,
+};
+
+// 5. cons `::` (right).
+ConsE: Box<Expr> = {
+    <lo:@L> <h:AddE> "::" <t:ConsE> <hi:@R> => Box::new(Expr::Cons {
+        head: h,
+        tail: t,
+        span: Span::new(lo, hi),
+    }),
+    <a:AddE> => a,
+};
+
+// 4. `+ -` (left).
+AddE: Box<Expr> = {
+    <lo:@L> <l:AddE> <op:AddOp> <r:MulE> <hi:@R> => Box::new(Expr::Binary {
+        op,
+        lhs: l,
+        rhs: r,
+        span: Span::new(lo, hi),
+    }),
+    <a:MulE> => a,
+};
+
+AddOp: BinOp = {
+    "+" => BinOp::Add,
+    "-" => BinOp::Sub,
+};
+
+// 3. `* / mod land lor lxor lsl lsr asr` (left).
+MulE: Box<Expr> = {
+    <lo:@L> <l:MulE> <op:MulOp> <r:PrefixE> <hi:@R> => Box::new(Expr::Binary {
+        op,
+        lhs: l,
+        rhs: r,
+        span: Span::new(lo, hi),
+    }),
+    <a:PrefixE> => a,
+};
+
+MulOp: BinOp = {
+    "*" => BinOp::Mul,
+    "/" => BinOp::Div,
+    "mod" => BinOp::Mod,
+    "land" => BinOp::Land,
+    "lor" => BinOp::Lor,
+    "lxor" => BinOp::Lxor,
+    "lsl" => BinOp::Lsl,
+    "lsr" => BinOp::Lsr,
+    "asr" => BinOp::Asr,
+};
+
+// 2. prefix `-` / `not` (unary minus binds looser than application:
+// `-f x` = `-(f x)`).
+PrefixE: Box<Expr> = {
+    <lo:@L> "-" <r:PrefixE> <hi:@R> => Box::new(Expr::Unary {
+        op: UnaryOp::Neg,
+        operand: r,
+        span: Span::new(lo, hi),
+    }),
+    <lo:@L> "not" <r:PrefixE> <hi:@R> => Box::new(Expr::Unary {
+        op: UnaryOp::Not,
+        operand: r,
+        span: Span::new(lo, hi),
+    }),
+    <a:AppE> => a,
+};
+
+// 1. application: head + zero or more ATOM arguments. Zero args degenerates
+// to the head itself. Arguments are atoms — a prefix `-` is not an atom, so
+// `f -1` is subtraction and `f (-1)` is an application (brief §4).
+AppE: Box<Expr> = {
+    <lo:@L> <h:Atom> <args:(<Atom>)*> <hi:@R> => {
+        if args.is_empty() {
+            h
+        } else {
+            Box::new(Expr::App { head: h, args, span: Span::new(lo, hi) })
+        }
+    },
+};
+
+Atom: Box<Expr> = {
+    <lo:@L> "true" <hi:@R> => Box::new(Expr::Bool { value: true, span: Span::new(lo, hi) }),
+    <lo:@L> "false" <hi:@R> => Box::new(Expr::Bool { value: false, span: Span::new(lo, hi) }),
+    <lo:@L> <s:"IntLit"> <hi:@R> => Box::new(Expr::Int { text: s.to_string(), span: Span::new(lo, hi) }),
+    <lo:@L> <s:"StrLit"> <hi:@R> => Box::new(Expr::Str { value: s, span: Span::new(lo, hi) }),
+    <lo:@L> <c:"CharLit"> <hi:@R> => Box::new(Expr::Char { value: c, span: Span::new(lo, hi) }),
+    <lo:@L> "(" ")" <hi:@R> => Box::new(Expr::Unit(Span::new(lo, hi))),
+    // Parenthesised expressions carry the FULL TopE level (including
+    // `let … in …`): the brief's example `(let twice = x + x in twice * 2)`
+    // must parse. Tuple elements and annotation interiors stay at SeqE.
+    // (No @L/@R captures: unused in the action — keeps the generated code
+    // warning-free; M2 review F7.)
+    "(" <e:TopE> ")" => e,
+    <lo:@L> "(" <e:SeqE> ":" <t:Type> ")" <hi:@R> => Box::new(Expr::Annotated {
+        expr: e,
+        ty: Box::new(t),
+        span: Span::new(lo, hi),
+    }),
+    <lo:@L> "(" <e1:SeqE> <rest:( "," <SeqE> )+> ")" <hi:@R> => Box::new(Expr::Tuple {
+        items: once(e1).chain(rest).collect(),
+        span: Span::new(lo, hi),
+    }),
+    <lo:@L> "[" "]" <hi:@R> => Box::new(Expr::List { items: vec![], span: Span::new(lo, hi) }),
+    <lo:@L> "[" <e1:AssignE> <rest:( ";" <AssignE> )*> "]" <hi:@R> => Box::new(Expr::List {
+        items: once(e1).chain(rest).collect(),
+        span: Span::new(lo, hi),
+    }),
+    <lo:@L> <n:"Ident"> <hi:@R> => Box::new(Expr::Var { name: n.to_string(), span: Span::new(lo, hi) }),
+    <q:Qualified> => q,
+    <lo:@L> <c:"Ctor"> <hi:@R> => Box::new(Expr::Ctor { name: c.to_string(), span: Span::new(lo, hi) }),
+};
+
+// Qualified access `Module.name` / `raw.peek8` (the module part is a
+// namespace name: uppercase constructor-style or the lowercase `raw`;
+// M2 validates the compiler-provided namespace list).
+Qualified: Box<Expr> = {
+    <lo:@L> <m:"Ident"> "." <n:"Ident"> <hi:@R> => Box::new(Expr::Qualified {
+        module: m.to_string(),
+        item: n.to_string(),
+        span: Span::new(lo, hi),
+    }),
+    <lo:@L> <m:"Ctor"> "." <n:"Ident"> <hi:@R> => Box::new(Expr::Qualified {
+        module: m.to_string(),
+        item: n.to_string(),
+        span: Span::new(lo, hi),
+    }),
+};
+
+// ---------------------------------------------------------------------------
+// Match arms
+// ---------------------------------------------------------------------------
+
+Arm: Arm = {
+    <lo:@L> "|" <p:MPat> "->" <b:Site> <hi:@R> => Arm {
+        pat: p,
+        body: *b,
+        span: Span::new(lo, hi),
+    },
+};
+
+// ---------------------------------------------------------------------------
+// Patterns — match dialect (greedy constructor application allowed)
+// ---------------------------------------------------------------------------
+
+MPat: Pattern = <p:MPatAs> => p;
+
+MPatAs: Pattern = {
+    <lo:@L> <p:MPatCons> "as" <n:"Ident"> <hi:@R> => Pattern::As {
+        pat: Box::new(p),
+        name: n.to_string(),
+        span: Span::new(lo, hi),
+    },
+    <p:MPatCons> => p,
+};
+
+MPatCons: Pattern = {
+    <lo:@L> <h:MPatC> "::" <t:MPatCons> <hi:@R> => Pattern::Cons {
+        head: Box::new(h),
+        tail: Box::new(t),
+        span: Span::new(lo, hi),
+    },
+    <p:MPatC> => p,
+};
+
+MPatC: Pattern = {
+    <lo:@L> <c:"Ctor"> <a:PPat> <hi:@R> => Pattern::Ctor {
+        name: c.to_string(),
+        args: vec![a],
+        span: Span::new(lo, hi),
+    },
+    <a:PPat> => a,
+};
+
+// ---------------------------------------------------------------------------
+// Patterns — parameter dialect (no bare constructor application: `Some x`
+// would be ambiguous with two parameters; write `(Some x)` instead).
+// M1 follow-up ratifications: the unit literal pattern `()` and negative
+// integer patterns (`-` immediately followed by an integer literal; the span
+// covers the minus) are part of both dialects (the match dialect routes
+// through `PPat` for everything but greedy constructor application).
+// ---------------------------------------------------------------------------
+
+PPat: Pattern = {
+    <lo:@L> "_" <hi:@R> => Pattern::Wild(Span::new(lo, hi)),
+    <lo:@L> <s:"IntLit"> <hi:@R> => Pattern::Int { text: s.to_string(), span: Span::new(lo, hi) },
+    <mlo:@L> "-" <s:"IntLit"> <hi:@R> => Pattern::Int {
+        text: format!("-{s}"),
+        span: Span::new(mlo, hi),
+    },
+    <lo:@L> <c:"CharLit"> <hi:@R> => Pattern::Char { value: c, span: Span::new(lo, hi) },
+    <lo:@L> <s:"StrLit"> <hi:@R> => Pattern::Str { value: s, span: Span::new(lo, hi) },
+    <lo:@L> "true" <hi:@R> => Pattern::Bool { value: true, span: Span::new(lo, hi) },
+    <lo:@L> "false" <hi:@R> => Pattern::Bool { value: false, span: Span::new(lo, hi) },
+    <lo:@L> "(" ")" <hi:@R> => Pattern::Unit(Span::new(lo, hi)),
+    <lo:@L> <n:"Ident"> <hi:@R> => Pattern::Var { name: n.to_string(), span: Span::new(lo, hi) },
+    <lo:@L> <c:"Ctor"> <hi:@R> => Pattern::Ctor { name: c.to_string(), args: vec![], span: Span::new(lo, hi) },
+    "(" <p:MPat> ")" => p,
+    <lo:@L> "(" <p1:MPat> <rest:( "," <MPat> )+> ")" <hi:@R> => Pattern::Tuple {
+        items: once(p1).chain(rest).collect(),
+        span: Span::new(lo, hi),
+    },
+    <lo:@L> "(" <p:MPat> ":" <t:Type> ")" <hi:@R> => Pattern::Annotated {
+        pat: Box::new(p),
+        ty: Box::new(t),
+        span: Span::new(lo, hi),
+    },
+    <lo:@L> "[" "]" <hi:@R> => Pattern::List { items: vec![], span: Span::new(lo, hi) },
+    <lo:@L> "[" <p1:MPat> <rest:( ";" <MPat> )*> "]" <hi:@R> => Pattern::List {
+        items: once(p1).chain(rest).collect(),
+        span: Span::new(lo, hi),
+    },
+};

@@ -1,0 +1,18 @@
+(* Positive fixture: inline nested match ownership (M1 follow-up
+   ratification) — a same-line `|` after a nested `match … with` belongs to
+   the INNERMOST open match (greedy). The outer match's next arm starts on a
+   new line at the outer arm column. *)
+
+let inner_first x y =
+    match x with
+    | 0 -> match y with | 1 -> "a" | _ -> "b"
+    | _ -> "c"
+
+let nested_both_inline x y =
+    match x with | 0 -> match y with | 1 -> "a" | _ -> "b" | _ -> "c"
+
+let permissive_else c =
+    if c then
+        1
+      else
+        2

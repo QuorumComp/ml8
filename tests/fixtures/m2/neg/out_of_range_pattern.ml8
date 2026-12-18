@@ -1,0 +1,3 @@
+let f (n : i8) = match n with
+    | 300 -> 1
+    | _ -> 2

@@ -1,0 +1,82 @@
+(* Positive fixture: pattern forms of brief §3.2/§4 in match arms. *)
+
+type color = Red | Green | Blue
+type wrap 'a = Wrap of 'a
+type point = P of i8 * i8
+
+let by_literal n =
+    match n with
+    | 0 -> "zero"
+    | 1 -> "one"
+    | _ -> "many"
+
+let by_bool b =
+    match b with
+    | true -> "yes"
+    | false -> "no"
+
+let by_char c =
+    match c with
+    | 'a' -> "ay"
+    | '\n' -> "newline"
+    | _ -> "other"
+
+let by_string s =
+    match s with
+    | "abc" -> "found"
+    | "" -> "empty"
+    | _ -> "no"
+
+let by_ctor w =
+    match w with
+    | Wrap p -> p
+    | Wrap (p, q) -> p
+
+let by_point pt =
+    match pt with
+    | P (x, y) -> x + y
+    | P _ -> 0
+
+let by_list xs =
+    match xs with
+    | [] -> 0
+    | [a] -> a
+    | a :: b :: rest -> a + b
+    | _ :: _ -> 1
+
+let nested_pat o =
+    match o with
+    | Some (Some x) -> x
+    | Some (None) -> 0
+    | None -> -1
+
+let as_pat xs =
+    match xs with
+    | [] as all -> 0
+    | head :: _ as whole -> 1
+
+let annotated_pat w =
+    match w with
+    | (n : i8) -> n
+
+let tuple_pat pr =
+    match pr with
+    | (a, b) -> a
+    | (a, b, c) -> c
+
+let arm_block n =
+    match n with
+    | 0 ->
+        let z = 1
+        z
+    | _ -> 2
+
+let nested_match xs =
+    match xs with
+    | 0 ->
+        match xs with
+        | 1 -> "inner"
+        | _ -> "inner-other"
+    | _ -> "outer"
+
+let inline_arms n = match n with | 0 -> "z" | 1 -> "o" | _ -> "m"

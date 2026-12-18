@@ -1,0 +1,2 @@
+(* NEG: `\q` is not a valid escape. *)
+let s = "a\qb"

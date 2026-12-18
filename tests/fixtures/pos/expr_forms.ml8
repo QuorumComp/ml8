@@ -1,0 +1,39 @@
+(* Positive fixture: expression forms of brief §3.2/§4. *)
+
+let u = ()
+let t = (1, "two", '3', true)
+let lst = [1; 2; 3]
+let empty = []
+let consed = 1 :: 2 :: []
+let s = "escapes: \n \r \t \\ \" \0 inside"
+let c = '\''
+let ann = (expr : i8)
+let qual_upper = List.map f xs
+let qual_lower = raw.peek8 addr
+let qual_poke = raw.poke8 addr v
+let seq_unit = do_a; do_b; do_c
+let if_chain c = if c then 1 elif c2 then 2 else 3
+let if_blocks c =
+    if c then
+        let a = 1
+        a + 1
+    elif c2 then
+        2
+    else
+        let b = 3
+        b
+let fun1 = fun x -> x
+let fun2 = fun x y -> x + y
+let fun_block =
+    fun n ->
+        let m = n * 2
+        m + 1
+let nested_fun = fun f -> fun x -> f x
+let app_head = List.map
+let unit_call = f ()
+let annotated_arg = g (x : i8)
+let assign_in_block =
+    let r = g <- 5
+    r
+let pipe_expr = data |> transform |> finish
+let if_scrut = match if_chain true with | 1 -> "one" | _ -> "other"

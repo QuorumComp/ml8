@@ -1,0 +1,36 @@
+(* Positive fixture: the full operator ladder of brief §4 — one binding per
+   form, golden-dumped to pin grouping/associativity. *)
+
+let op_add    = a + b + c            (* left: (a+b)+c *)
+let op_sub    = a - b - c            (* left *)
+let op_mul    = a * b * c
+let op_div    = a / b / c
+let op_mod    = a mod b mod c
+let op_bitwise = a land b lor c lxor d
+let op_shifts = a lsl b lsr c asr d
+let op_prec   = a + b * c            (* a + (b*c) *)
+let op_prec2  = a * b + c * d
+let op_cons   = h1 :: h2 :: []       (* right: h1::(h2::[]) *)
+let op_cmp    = a = b                (* one comparison only; chained is a syntax error *)
+let op_ne     = a <> b
+let op_ord    = a < b
+let op_ord2   = a <= b
+let op_ord3   = a > b
+let op_ord4   = a >= b
+let op_and    = p && q && r          (* right: p&&(q&&r) *)
+let op_or     = p || q || r
+let op_pipe   = v |> f |> g          (* left: (v|>f)|>g *)
+let op_neg    = -e
+let op_not    = not b
+let op_negprec = -f x                (* -(f x): prefix binds looser than application *)
+let op_notprec = not (a && b)
+let op_mixed  = not a && b           (* (not a) && b *)
+let op_seq    = discard; tail        (* sequencing *)
+
+let mutable g : i8 = 0
+let assign_lhs = g <- 9
+let assign_pipe = g <- e1 |> f       (* g <- (e1 |> f) *)
+let assign_seq = g <- e1; e2         (* (g <- e1); e2 *)
+let paren_cmp = (a = b) = c          (* parens make chained comparison legal *)
+let app_atom  = f (-1)               (* application with a negated literal argument *)
+let sub_atom  = f - 1                (* subtraction: a prefix `-` is not an atom *)

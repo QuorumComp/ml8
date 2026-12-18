@@ -1,0 +1,3 @@
+(let inner_first (var x) (var y) (block (match (var x) (arm (int 0) (match (var y) (arm (int 1) (str "a")) (arm (wild) (str "b")))) (arm (wild) (str "c")))))
+(let nested_both_inline (var x) (var y) (block (match (var x) (arm (int 0) (match (var y) (arm (int 1) (str "a")) (arm (wild) (str "b")) (arm (wild) (str "c")))))))
+(let permissive_else (var c) (block (if (var c) (block (int 1)) (else (block (int 2))))))

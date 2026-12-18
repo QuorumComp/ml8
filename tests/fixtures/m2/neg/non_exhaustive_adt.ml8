@@ -1,0 +1,4 @@
+type color = Red | Green | Blue
+let f c = match c with
+    | Red -> 1
+    | Blue -> 2

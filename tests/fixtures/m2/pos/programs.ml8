@@ -1,0 +1,49 @@
+(* M2 positive fixture: a realistic v1-shaped program exercising name
+   resolution, ADTs, matching, namespaces, globals and extern declarations. *)
+
+type color = Red | Green | Blue
+type shape = Circle of i8 | Rect of i8 * i8
+
+let rec sum_list xs =
+    match xs with
+    | [] -> 0
+    | head :: tail -> head + sum_list tail
+
+let rec evn n = if n = 0 then true else od (n - 1)
+and od n = if n = 0 then false else evn (n - 1)
+
+let describe c =
+    match c with
+    | Red -> "red"
+    | Green -> "green"
+    | Blue -> "blue"
+
+let area s =
+    match s with
+    | Circle r -> i8_to_i16 r * i8_to_i16 r
+    | Rect (w, h) -> i8_to_i16 w * i8_to_i16 h
+
+let classify n =
+    match n with
+    | 0 -> "zero"
+    | 1 -> "one"
+    | _ -> "many"
+
+let widened : i16 = i8_to_i16 7
+
+let mutable counter : i8 = 0
+
+let bump () = counter <- counter + 1; counter
+
+extern jsqrt : i8 -> i8
+
+let main = fun () ->
+    let total = sum_list [1; 2; 3] in
+    let c = describe Green in
+    let k = bump () in
+    Print.string c;
+      Print.i8 total;
+      Print.i8 k;
+      (match classify total with
+       | "zero" -> Print.newline ()
+       | _ -> Print.newline ())
