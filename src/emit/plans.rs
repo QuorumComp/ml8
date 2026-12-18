@@ -285,6 +285,17 @@ impl<'p> Emitter<'p> {
 
     /// Tag-dispatched destructor: read the tag, release exactly the matching
     /// constructor's pointer fields, then free the block inline.
+    ///
+    /// Chain discipline (F-1 / M5.1): the chain EXITS after a matched arm.
+    /// A matched arm's child releases (`emit_release_field` → `jal`) clobber
+    /// T, so a fallthrough into the next `cmp t,<tag>` would compare the
+    /// polluted T against the next tag — when the pollution happens to equal
+    /// that tag the arm phantom-matches and releases another constructor's
+    /// fields against this block (wrong-field/wild release — the F-3
+    /// corruption family). Arms are exclusive, so every arm body jumps past
+    /// the remaining chain to the free. The mismatch paths preserve T (only
+    /// `cmp`/`jcc` sit between the single tag load and the next compare), so
+    /// that one load feeds every comparison of the chain.
     fn emit_tagdispatch_dtor(&mut self, label: &str, inst: u32, tag_fields: &[Vec<usize>]) -> Result<(), EmitError> {
         let a = self.adt(inst).clone();
         self.comment(&format!(
@@ -298,6 +309,7 @@ impl<'p> Emitter<'p> {
         self.il(1, "\tld\tft,de");
         self.il(2, "\tadd\tft,4");
         self.il(1, "\tld\tt,(ft)");
+        let l_free = self.fresh();
         for (tag, fields) in tag_fields.iter().enumerate() {
             let l_next = self.fresh();
             self.il(2, format!("\tcmp\tt,{}", tag));
@@ -307,9 +319,13 @@ impl<'p> Emitter<'p> {
                     self.emit_release_field(p, f.offset, &f.ty)?;
                 }
             }
+            // Matched arm: leave the chain — no later compare may run on the
+            // T this arm's releases clobbered (F-1).
+            self.jump(Jump::J(l_free.clone()));
             self.label(l_next);
         }
         // Defensive fallthrough (the tags are exhaustive): free anyway.
+        self.label(l_free);
         self.emit_free_inline(p);
         self.end_routine();
         Ok(())

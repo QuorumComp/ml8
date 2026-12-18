@@ -2122,6 +2122,16 @@ enum Lk {
 /// leaves the partner dead or re-staged); lines unreachable from the entry
 /// are not analysed; this is a regression guard calibrated on the
 /// emitter's idioms, not a verifier.
+///
+/// Scope note (M5.1, F-1): the lint stays FT-POLLUTION-only. The stale-T
+/// hazard class it does NOT cover — a compare chain reading T across a
+/// `jal` without a reload (the F-1 tag-dispatch destructor shape) — is
+/// indistinguishable here from the legitimate post-call consumption of a
+/// call result (`emit_plan_compare` parks its bool in T and the eq chains
+/// compare it with `cmp t,$00`): modelling post-call T as stale would flag
+/// every one of those. That class is guarded structurally instead, by
+/// `m51_r1_tagdispatch_chain_exits_after_a_matched_arm` /
+/// `m51_r2_phantom_arm_tag_one_is_unreachable_after_the_arm_zero_call`.
 fn lint_ft_clobbers(asm: &str) -> Vec<String> {
     // ---- classify every line -------------------------------------------
     #[derive(Clone)]
@@ -2626,4 +2636,264 @@ fn m5_r13_dir_list_closes_on_every_open_success_path() {
         );
     }
     // The behavioural witness: smoke probe m5dirl (N N N identical).
+}
+
+// ---------------------------------------------------------------------------
+// M5.1 hotfix witnesses: F-1 tag-dispatch chain exit, F-2 splice-at-found
+// ---------------------------------------------------------------------------
+
+/// The F-1 witness source: a two-constructor ADT whose BOTH constructors
+/// carry a pointer field, so the tag-dispatch destructor's arm bodies each
+/// contain a child-release `jal`. This is also the F-1 regression shape:
+/// arm 0 (Leaf, tag 0) releases a string child — under a drain that release
+/// leaves T=1 (see `m51_r2_...`) — and the NEXT tag is 1.
+const WIT_TAGDISPATCH: &str = "type node = Leaf of string | More of u16 * string\n\
+     let main = fun () ->\n\
+         let a = Leaf \"ab\" in\n\
+         let b = More (7, \"cd\") in\n\
+         Print.newline ()";
+
+/// Scan one tag-dispatch chain window (the lines from the tag load up to —
+/// but not including — the inline free's head load): returns every F-1
+/// discipline violation found. An empty result means the chain honours the
+/// M5.1 contract: exactly one tag load feeds every compare, every compare
+/// is consumed by its own `j/ne`, every arm has exactly one unconditional
+/// exit to a common label, and NO compare is reachable after a child-release
+/// call without passing an arm exit first (the phantom-arm impossibility).
+fn tagdispatch_chain_violations(chain: &[String]) -> Vec<String> {
+    let mut bad: Vec<String> = Vec::new();
+    let loads: Vec<usize> = chain.iter().enumerate()
+        .filter(|(_, l)| *l == "ld\tt,(ft)")
+        .map(|(i, _)| i)
+        .collect();
+    if loads.len() != 1 {
+        bad.push(format!("expected exactly one tag load, got {}", loads.len()));
+    }
+    let cmps: Vec<usize> = chain.iter().enumerate()
+        .filter(|(_, l)| l.starts_with("cmp\tt,"))
+        .map(|(i, _)| i)
+        .collect();
+    if cmps.is_empty() {
+        bad.push("no chain compares".into());
+    }
+    for &c in &cmps {
+        match chain.get(c + 1) {
+            Some(l) if l.starts_with("j/ne\t") => {}
+            other => bad.push(format!("compare at {c} is not consumed by a j/ne ({other:?})")),
+        }
+    }
+    // Unconditional exits: one per arm, all to the same label.
+    let exits: Vec<&str> = chain.iter()
+        .filter(|l| l.starts_with("j\t"))
+        .map(|l| l.as_str())
+        .collect();
+    if exits.len() != cmps.len() {
+        bad.push(format!(
+            "expected one post-match exit per arm ({}), got {}",
+            cmps.len(),
+            exits.len()
+        ));
+    }
+    if !exits.windows(2).all(|w| w[0] == w[1]) {
+        bad.push("arm exits do not all target one label".into());
+    }
+    // The phantom core: every child-release call must be dominated by an
+    // arm exit before the next compare (or end the chain).
+    let jals: Vec<usize> = chain.iter().enumerate()
+        .filter(|(_, l)| l.starts_with("jal\t"))
+        .map(|(i, _)| i)
+        .collect();
+    if jals.is_empty() {
+        bad.push("the chain has no child-release call — not a destructor chain".into());
+    }
+    for &j in &jals {
+        let exit = chain[j..].iter().position(|l| l.starts_with("j\t"));
+        let next_cmp = chain[j..].iter().position(|l| l.starts_with("cmp\tt,"));
+        match (exit, next_cmp) {
+            (Some(e), Some(c)) if e < c => {}
+            (Some(_), None) => {}
+            _ => bad.push(format!(
+                "a child-release call at {j} is reachable to the next compare without an arm exit"
+            )),
+        }
+    }
+    bad
+}
+
+/// The chain window of an emitted tag-dispatch destructor: from the tag
+/// load up to (exclusive) the inline free's head load.
+fn tagdispatch_window(asm: &str, dtor_label: &str) -> Vec<String> {
+    let lines = region_lines(asm, dtor_label);
+    let tag_i = lines
+        .iter()
+        .position(|l| l == "ld\tt,(ft)")
+        .unwrap_or_else(|| panic!("{dtor_label}: no tag load"));
+    let free_i = lines[tag_i..]
+        .iter()
+        .position(|l| l == "ld\tbc,ml8_free_head")
+        .map(|k| tag_i + k)
+        .unwrap_or_else(|| panic!("{dtor_label}: no inline free after the tag load"));
+    lines[tag_i..free_i].to_vec()
+}
+
+#[test]
+fn m51_r1_tagdispatch_chain_exits_after_a_matched_arm() {
+    // F-1 (M5.1 hotfix, HIGH): the tag-dispatch destructor loaded the tag
+    // ONCE and then ran one `cmp t,<tag>` per constructor with FALLTHROUGH
+    // between the arms. A matched arm's child releases (jal) clobber T — a
+    // fallthrough compare reads the polluted value, and when the pollution
+    // equals the next tag that arm phantom-matches: another constructor's
+    // fields release against this block (wrong-field/wild release — the F-3
+    // corruption family). The fix makes the chain EXCLUSIVE: every arm body
+    // jumps past the remaining chain to the free; the mismatch paths never
+    // write T (only cmp/jcc sit between the load and the next compare), so
+    // the single load stays valid for every comparison it feeds.
+    let asm = emit_ok(WIT_TAGDISPATCH);
+    let chain = tagdispatch_window(&asm, "ml8_dtor_u_node");
+    let bad = tagdispatch_chain_violations(&chain);
+    assert!(bad.is_empty(), "F-1 discipline violations:\n{}", bad.join("\n"));
+
+    // The pre-fix shape, minimised to its hazard core: the same scan MUST
+    // flag it (this is the regression the fix removes — a fallthrough from
+    // the child-release call into the next compare).
+    let pre_fix = "\tpick\tde,3\n\tld\tft,de\n\tadd\tft,4\n\tld\tt,(ft)\n\
+                   \tcmp\tt,0\n\tj/ne\t.L1\n\tjal\tml8_release_seq\n\
+                   \tcmp\tt,1\n\tj/ne\t.L2\n\tjal\tml8_release_seq\n\
+                   \tld\tbc,ml8_free_head\n";
+    let pre_lines: Vec<String> = pre_fix
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    // Window: tag load .. exclusive of the free's head load.
+    let s = pre_lines.iter().position(|l| l == "ld\tt,(ft)").unwrap();
+    let e = pre_lines[s..].iter().position(|l| l == "ld\tbc,ml8_free_head").unwrap() + s;
+    let bad_pre = tagdispatch_chain_violations(&pre_lines[s..e]);
+    assert!(
+        !bad_pre.is_empty(),
+        "the pre-fix fallthrough shape must be flagged by the scan"
+    );
+    // The behavioural witness: the phantom mechanism is pinned concretely
+    // by m51_r2_phantom_arm_tag_one_is_unreachable_after_the_arm_zero_call.
+}
+
+#[test]
+fn m51_r2_phantom_arm_tag_one_is_unreachable_after_the_arm_zero_call() {
+    // The F-1 regression shape, concretely. (a) The pollution source: a
+    // child release running INSIDE a destructor takes the release entry's
+    // guarded no-drain path, which reads ml8_draining (=1 while the sweep
+    // runs destructors) into T — so the call returns with T=1. (b) The
+    // phantom pair: arm 0 is tag 0 and the NEXT compare is `cmp t,1` — the
+    // exact collision the review record describes. Pre-fix the arm fell
+    // through into that compare on the polluted T and phantom-matched
+    // (More's string field released against the Leaf block — a wild
+    // pointer). Post-fix the arm exits the chain, so `cmp t,1` is
+    // unreachable after the call, and the exit lands past the WHOLE chain.
+    let asm = emit_ok(WIT_TAGDISPATCH);
+    // (a) the drain guard: `ld t,(ml8_draining)` + `cmp t,$00` + j/ne —
+    // T=1 on the path a destructor's child release takes.
+    let rel = region_lines(&asm, "ml8_release_seq");
+    let gi = rel
+        .iter()
+        .position(|l| l == "ld\tbc,ml8_draining")
+        .expect("drain guard in ml8_release_seq");
+    assert_eq!(rel[gi + 1], "ld\tt,(bc)");
+    assert_eq!(rel[gi + 2], "cmp\tt,$00");
+    assert!(rel[gi + 3].starts_with("j/ne\t"), "the no-drain path branches on the flag");
+    // (b) the phantom pair in the dtor chain.
+    let lines = region_lines(&asm, "ml8_dtor_u_node");
+    let c0 = lines.iter().position(|l| l == "cmp\tt,0").expect("arm 0 compare");
+    let c1 = lines.iter().position(|l| l == "cmp\tt,1").expect("arm 1 compare (tag 1)");
+    assert!(c0 < c1, "the arms run in tag order");
+    let last_jal = lines[..c1]
+        .iter()
+        .rposition(|l| l.starts_with("jal\t"))
+        .expect("arm 0 releases a child");
+    let between = &lines[last_jal..c1];
+    let exit = between
+        .iter()
+        .find(|l| l.starts_with("j\t"))
+        .unwrap_or_else(|| panic!("no arm exit separates the call from cmp t,1 — the phantom is reachable"));
+    // The exit target is a label defined PAST the whole chain (the free
+    // section), never back into it.
+    let tgt = exit.trim_start_matches("j\t").to_string();
+    let tgt_i = lines
+        .iter()
+        .position(|l| l == &format!("{tgt}:"))
+        .unwrap_or_else(|| panic!("exit target {tgt} undefined"));
+    let last_cmp = lines.iter().rposition(|l| l.starts_with("cmp\tt,"))
+        .expect("chain compares");
+    assert!(
+        tgt_i > last_cmp,
+        "the arm exit must land past the WHOLE chain, got target at {tgt_i} vs last compare at {last_cmp}"
+    );
+}
+
+#[test]
+fn m51_r3_alloc_splices_the_remainder_at_the_found_position() {
+    // F-2 (M5.1 hotfix, LOW–MED): ml8_alloc's split used to re-anchor the
+    // free-list head UNCONDITIONALLY (`free_head = srest`) — when the
+    // matched block was NOT the list head, the whole head..pred prefix was
+    // orphaned: lost from reuse forever (a permanent leak; the
+    // first-fit/premature-OOM class under pressure, not corruption). The
+    // remainder now takes the found block's PLACE: [pred] = srest when
+    // pred ≠ 0, free_head = srest only when pred == 0 — mirroring the
+    // unlink's own conditional. The unlink/split ordering and the
+    // overflow-safe size math are unchanged (srem = ssz − size; split only
+    // when srem ≥ 5; srest = b + 4 + size ≤ b + ssz — no wrap possible
+    // inside the heap window).
+    let asm = emit_fixture("heap_loop.ml8");
+    let region = routine_region(&asm, "ml8_alloc");
+    // Slot map pinned by emit_allocator: sp=2 (pred), sn=4, srest=6, sb=1.
+    // Anchor: the [srest] = sn store — the remainder inherits b's next-free
+    // link (unchanged by the fix).
+    let anchor = "pick\tde,4\n\tld\tft,de\n\tpick\tde,6\n\tld\t(de),ft";
+    assert_eq!(region.matches(anchor).count(), 1, "the [srest]=sn anchor must be unique");
+    let a_i = region.find(anchor).unwrap() + anchor.len();
+    // Window: anchor → the split path's rc store ([b+0..1] = 1).
+    let rc_store = "ld\tft,$0001\n\tpick\tde,1\n\tld\t(de),ft";
+    let r_i = region[a_i..]
+        .find(rc_store)
+        .map(|k| a_i + k)
+        .expect("the split path's rc store");
+    let window = &region[a_i..r_i];
+    // The re-anchor is CONDITIONAL on pred: one test, one branch...
+    assert_eq!(window.matches("tst\tft").count(), 1, "the pred test");
+    assert_eq!(window.matches("j/ne\t").count(), 1, "the pred branch");
+    // ...the pred==0 side stores the head...
+    assert_eq!(window.matches("ld\tbc,ml8_free_head").count(), 1, "the head store");
+    assert!(
+        window.contains("pick\tde,6\n\tld\tft,de\n\tld\tbc,ml8_free_head\n\tld\t(bc),ft"),
+        "the pred==0 side must store srest into ml8_free_head"
+    );
+    // ...and the pred≠0 side splices [pred] = srest (the fix).
+    assert!(
+        window.contains("pick\tde,6\n\tld\tft,de\n\tpick\tde,2\n\tld\t(de),ft"),
+        "the pred≠0 side must splice srest into [pred]"
+    );
+    // Ordering: test → branch → BOTH stores behind it. A straight-line
+    // re-anchor (the pre-fix shape) cannot satisfy this.
+    let tst_i = window.find("tst\tft").unwrap();
+    let jne_i = window.find("j/ne\t").unwrap();
+    let head_i = window.find("ld\tbc,ml8_free_head").unwrap();
+    let splice_i = window.find("pick\tde,6\n\tld\tft,de\n\tpick\tde,2").unwrap();
+    assert!(
+        tst_i < jne_i && jne_i < head_i && jne_i < splice_i,
+        "the head store and the [pred] splice must both sit behind the pred branch"
+    );
+    // The pre-fix shape, minimised: the anchor followed by an UNCONDITIONAL
+    // re-anchor and the rc store. The same conditionality checks must fail
+    // on it (no pred test, no branch — the prefix-orphaning shape).
+    let pre_window = "pick\tde,4\n\tld\tft,de\n\tpick\tde,6\n\tld\t(de),ft\n\
+                      ld\tbc,ml8_free_head\n\tpick\tde,6\n\tld\tft,de\n\tld\t(bc),ft\n\
+                      ld\tft,$0001\n\tpick\tde,1\n\tld\t(de),ft";
+    assert_eq!(pre_window.matches("tst\tft").count(), 0);
+    assert_eq!(pre_window.matches("j/ne\t").count(), 0);
+    assert!(
+        pre_window.contains("ld\tbc,ml8_free_head\n\tpick\tde,6\n\tld\tft,de\n\tld\t(bc),ft"),
+        "the pre-fix shape is the unconditional re-anchor"
+    );
+    // Runtime handoff: free-list LENGTH/integrity across mixed-size
+    // alloc/free cycles with a non-head split is execution evidence — the
+    // M6 heap-reuse probe carries it (IMPLEMENTATION-PLAN M5.1 record).
 }

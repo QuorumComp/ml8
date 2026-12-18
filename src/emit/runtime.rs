@@ -873,11 +873,30 @@ impl<'p> Emitter<'p> {
         self.load_slot(sn);
         self.il(2, format!("\tpick\tde,{}", srest));
         self.il(4, "\tld\t(de),ft");
-        // free_head = srest
-        self.il(4, "\tld\tbc,ml8_free_head");
+        // Splice the remainder at the FOUND position (F-2 / M5.1): the
+        // unlink above removed b from the list, so the remainder takes b's
+        // place — [pred] = srest when pred ≠ 0, and free_head = srest only
+        // when pred == 0. The old unconditional `free_head = srest`
+        // re-anchored the head on every split, orphaning the whole
+        // head..pred prefix whenever the match was not the list head (a
+        // permanent leak — first-fit/premature-OOM class under pressure).
+        self.load_slot(sp); // FT = pred
+        self.il(1, "\ttst\tft");
+        let l_haspred2 = self.fresh();
+        self.jump(Jump::Jcc("ne".into(), l_haspred2.clone()));
+        // pred == 0: free_head = srest
         self.il(2, format!("\tpick\tde,{}", srest));
         self.il(1, "\tld\tft,de");
+        self.il(4, "\tld\tbc,ml8_free_head");
         self.il(4, "\tld\t(bc),ft");
+        let l_spliced = self.fresh();
+        self.jump(Jump::J(l_spliced.clone()));
+        self.label(l_haspred2);
+        // pred ≠ 0: [pred] = srest
+        self.load_slot(srest); // FT = srest
+        self.il(2, format!("\tpick\tde,{}", sp)); // DE = pred
+        self.il(4, "\tld\t(de),ft");
+        self.label(l_spliced);
         // [b+0..1] = 1 (rc)
         self.il(4, "\tld\tft,$0001");
         self.il(2, format!("\tpick\tde,{}", sb));
