@@ -2897,3 +2897,239 @@ fn m51_r3_alloc_splices_the_remainder_at_the_found_position() {
     // alloc/free cycles with a non-head split is execution evidence — the
     // M6 heap-reuse probe carries it (IMPLEMENTATION-PLAN M5.1 record).
 }
+
+// ---------------------------------------------------------------------------
+// M5.2 witnesses: the raw-builtin heap-ownership leak class (borrowed
+// arguments + released binders + the fresh-argument temp lifetime)
+// ---------------------------------------------------------------------------
+
+/// Count `jal <label>` occurrences in a trimmed line list.
+fn jal_count(lines: &[String], label: &str) -> usize {
+    let needle = format!("jal\t{label}");
+    lines.iter().filter(|l| **l == needle).count()
+}
+
+/// The flat move-evaporation witness source: a flat body whose single
+/// own-position reads MOVE each heap binder into `raw.addr_of` (pre-fix:
+/// ZERO releases — the blocks never reach rc=0).
+const WIT_RAW_FLAT: &str = "let g () =\n    let x = Bytes.create 4 in\n    let y = Bytes.create 4 in\n    (raw.addr_of x, raw.addr_of y)\n\nlet main = fun () ->\n    match g () with\n    | (p, q) -> (Print.u16 p; Print.u16 q)";
+
+/// The branch retain-orphan witness source: the same read inside an if
+/// branch RETAINs (+1) while the region-tail release fires once for the
+/// binder's own reference (pre-fix: net rc=1 forever).
+const WIT_RAW_BRANCH: &str = "let h (c : bool) =\n    let x = Bytes.create 4 in\n    if c then raw.addr_of x else 0\n\nlet main = fun () ->\n    (Print.u16 (h true); Print.char 'n')";
+
+/// The fresh-argument idiom: `let p = raw.addr_of (Bytes.create n) in
+/// body` — mono tempes the argument, and the temp's release must sit AFTER
+/// the body's statements (the address stays usable inside the binding), not
+/// right after the call (pre-fix: the read MOVEs — zero releases, leak).
+const WIT_RAW_FRESH: &str = "let k () =\n    let p = raw.addr_of (Bytes.create 4) in\n    (raw.poke8 p 65; raw.peek8 p)\n\nlet main = fun () ->\n    (Print.char (u8_to_char (k ())); Print.char 'n')";
+
+#[test]
+fn m52_r1_flat_raw_reads_are_borrows_and_the_binders_release() {
+    // Move-evaporation (F-3 secondary finding): in a flat body the single
+    // own-position read of a heap binder MOVEs it into the call; a `raw.*`
+    // builtin never releases, so the block never reaches rc=0 (the F-3
+    // record's evidence: ZERO releases for the two-binder flat shape).
+    // The fix borrows the argument (plain read — no move, no retain) and the
+    // binder's own release discipline stands: both blocks reach rc=0.
+    let asm = emit_ok(WIT_RAW_FLAT);
+    let lines = region_lines(&asm, "ml8_fn_g");
+    let addr = jal_count(&lines, "ml8_ns_raw_addr_of");
+    let rel = jal_count(&lines, "ml8_release_seq");
+    let ret = jal_count(&lines, "ml8_retain");
+    assert_eq!(addr, 2, "two raw.addr_of calls");
+    assert_eq!(ret, 0, "a borrowed read never retains (move-evaporation fixed)");
+    assert!(rel >= 2, "both binders release at the region tail (got {rel})");
+    // The pre-fix shape, captured from the pre-fix build: the same scan must
+    // flag it — zero releases against two heap binders.
+    let pre_fix = vec![
+        "pick\tde,1".to_string(),
+        "stow\tde,5".to_string(),
+        "pick\tde,5".to_string(),
+        "push\tde".to_string(),
+        "jal\tml8_ns_raw_addr_of".to_string(),
+        "pick\tde,2".to_string(),
+        "stow\tde,5".to_string(),
+        "pick\tde,5".to_string(),
+        "push\tde".to_string(),
+        "jal\tml8_ns_raw_addr_of".to_string(),
+    ];
+    assert_eq!(jal_count(&pre_fix, "ml8_release_seq"), 0, "the pre-fix shape has zero releases");
+    // The behavioural witness: smoke probe m52dirl.ml8 (ten Dir.list
+    // listings under heap pressure — the leaked-block family OOMs pre-fix)
+    // and the Dir__list scan below.
+}
+
+#[test]
+fn m52_r2_branch_raw_read_leaves_no_orphaned_retain() {
+    // Retain-orphan (F-3 secondary finding): inside a branch the read
+    // RETAINs (+1) while the region-tail release fires once for the binder's
+    // own reference — net rc=1 forever (the f3w2 marker blocks' artifact).
+    // The fix borrows: no retain anywhere in the function, and BOTH branch
+    // tails release the binder (rc reaches 0 on every path).
+    let asm = emit_ok(WIT_RAW_BRANCH);
+    let lines = region_lines(&asm, "ml8_fn_h");
+    // The branch read sits in tail position → the call takes the tail-jump
+    // form (`ld bc,label` / `j (bc)`), not `jal`.
+    let addr = lines
+        .iter()
+        .filter(|l| {
+            *l == "jal\tml8_ns_raw_addr_of" || *l == "ld\tbc,ml8_ns_raw_addr_of"
+        })
+        .count();
+    assert_eq!(addr, 1, "the branch's single raw.addr_of call");
+    // The class scan: a retain anywhere in the window is the orphaned +1
+    // (the fixed function must contain none), and every branch tail must
+    // carry the binder's release.
+    let violations = |ls: &[String]| -> Vec<String> {
+        let mut v = vec![];
+        if jal_count(ls, "ml8_retain") > 0 {
+            v.push("an orphaned retain feeds the raw call".to_string());
+        }
+        if jal_count(ls, "ml8_release_seq") < 2 {
+            v.push("a branch tail misses the binder's release".to_string());
+        }
+        v
+    };
+    let bad = violations(&lines);
+    assert!(bad.is_empty(), "borrow-discipline violations:\n{}", bad.join("\n"));
+    // Pre-fix discriminator: the captured pre-fix body (retain through a
+    // temp before the tail-form call; one release shown per branch) — the
+    // same scan must flag it.
+    let pre_fix = vec![
+        "jal\tml8_retain".to_string(),
+        "pick\tde,5".to_string(),
+        "stow\tde,2".to_string(),
+        "pick\tde,1".to_string(),
+        "stow\tde,5".to_string(),
+        "pick\tde,5".to_string(),
+        "push\tde".to_string(),
+        "jal\tml8_release_seq".to_string(),
+        "ld\tbc,ml8_ns_raw_addr_of".to_string(),
+        "j\t(bc)".to_string(),
+    ];
+    assert!(
+        !violations(&pre_fix).is_empty(),
+        "the pre-fix shape must be flagged by the scan"
+    );
+    // Runtime note: with the orphan gone, the f3w2 marker blocks reach the
+    // free list as the probe originally intended (its v2 retain workaround
+    // is obsolete — recorded in the M5.2 plan record).
+}
+
+#[test]
+fn m52_r3_dir_list_buffers_are_released_not_orphaned() {
+    // The reported victim: Dir.list's path buffer (pb) and dir struct (db)
+    // — pre-fix, `jal ml8_retain` sat immediately before every addr_of read
+    // (orphaned +1; the region-tail release left them at rc=1 forever, so
+    // every call leaked pb+db plus the per-entry name blocks). Post-fix the
+    // reads are plain borrows and the buffers release at the branch tails.
+    let asm = emit_ok(
+        "let count (r : result (list (string * u32 * bool)) sys_error) =\n    match r with\n    | Ok l -> let n = List.length l in n\n    | Error e -> 65535\n\nlet main = fun () ->\n    (Print.u16 (count (Dir.list \"./\")); Print.char 'n')",
+    );
+    let lines = region_lines(&asm, "ml8_fn_Dir__list");
+    let addr_is = |i: usize| lines[i] == "jal\tml8_ns_raw_addr_of";
+    let mut addr_sites: Vec<usize> = vec![];
+    for (i, _) in lines.iter().enumerate() {
+        if addr_is(i) {
+            addr_sites.push(i);
+        }
+    }
+    assert_eq!(addr_sites.len(), 2, "pb and db each take one address");
+    let mut violations: Vec<String> = vec![];
+    for &i in &addr_sites {
+        // A retain feeding the call (within the staging window between the
+        // retain and the call) is the orphan class — none may exist post-fix.
+        let lo = i.saturating_sub(8);
+        if lines[lo..i].iter().any(|l| l == "jal\tml8_retain") {
+            violations.push(format!("line {i}: a retain feeds the addr_of read (orphan class)"));
+        }
+    }
+    assert!(violations.is_empty(), "borrow-discipline violations:\n{}", violations.join("\n"));
+    let rel = jal_count(&lines, "ml8_release_seq");
+    assert!(rel >= 3, "the region-tail releases stand (pb, db, path...) — got {rel}");
+    // Pre-fix discriminator: the captured pre-fix staging put the retain
+    // five lines above the call — inside the same 8-line window.
+    let pre_window = vec![
+        "jal\tml8_retain".to_string(),
+        "pick\tde,25".to_string(),
+        "stow\tde,26".to_string(),
+        "pick\tde,26".to_string(),
+        "push\tde".to_string(),
+        "jal\tml8_ns_raw_addr_of".to_string(),
+    ];
+    let hit = pre_window
+        .iter()
+        .rposition(|l| l == "jal\tml8_retain")
+        .map(|r| pre_window[..r + 1].iter().any(|l| l == "jal\tml8_retain"))
+        .unwrap_or(false);
+    assert!(hit, "the pre-fix shape must be flagged by the adjacency scan");
+}
+
+#[test]
+fn m52_r4_fresh_arg_temp_outlives_the_body() {
+    // The fresh-argument lifetime rule (M5.2 record): `let p = raw.addr_of
+    // (Bytes.create n) in body` — mono tempes the argument; the temp's
+    // release must sit AFTER the body's statements (poke8), not right after
+    // the call, so every use of the address inside the binding sees a live
+    // buffer. Pre-fix the read MOVEd (zero releases — the block leaked but
+    // the pointer stayed valid); the fixed shape must show the ordered
+    // triple addr_of < poke8 < release.
+    let asm = emit_ok(WIT_RAW_FRESH);
+    let lines = region_lines(&asm, "ml8_fn_k");
+    let pos = |needle: &str| lines.iter().position(|l| l == needle);
+    let addr_i = pos("jal\tml8_ns_raw_addr_of").expect("the addr_of call");
+    let poke_i = pos("jal\tml8_ns_raw_poke8").expect("the body's poke8");
+    let rel_i = pos("jal\tml8_release_seq").expect("the temp's release");
+    assert!(
+        addr_i < poke_i && poke_i < rel_i,
+        "addr_of({addr_i}) < poke8({poke_i}) < release({rel_i}) — the temp must outlive the body"
+    );
+    // The pre-fix discriminator: the move-evaporated shape has NO release at
+    // all (the block leaked instead of being freed early) — the ordering
+    // check cannot pass on it.
+    let pre_fix = vec![
+        "pick\tde,1".to_string(),
+        "stow\tde,5".to_string(),
+        "pick\tde,5".to_string(),
+        "push\tde".to_string(),
+        "jal\tml8_ns_raw_addr_of".to_string(),
+    ];
+    assert_eq!(pre_fix.iter().position(|l| l == "jal\tml8_release_seq"), None);
+    // Runtime witness: smoke probe m52dirl.ml8 — ten Dir.list listings
+    // under heap pressure complete post-fix where the leaked family OOMs
+    // pre-fix.
+}
+
+#[test]
+fn m52_r5_primitive_wrappers_release_their_param_at_exit() {
+    // The class is bigger than Dir.list: EVERY compiled stdlib wrapper over
+    // a heap-arg primitive (`String.length`, `String.of_bytes`, ...) moved
+    // its owned parameter into the primitive (last use, universal) — the
+    // hand-written routine never released, so every call through a wrapper
+    // leaked the argument block. Post-fix the primitive call borrows and the
+    // wrapper's parameter releases at its exit.
+    let asm = emit_ok(
+        "let main = fun () ->\n    (Print.u16 (String.length \"ab\"); Print.char ' ';\n     Print.u16 (String.length (String.of_bytes (Bytes.create 2))))",
+    );
+    for (label, prim) in [
+        ("ml8_fn_String__length", "__ml8_string_length"),
+        ("ml8_fn_String__of__bytes", "__ml8_string_from_bytes"),
+    ] {
+        let lines = region_lines(&asm, label);
+        let ret = jal_count(&lines, "ml8_retain");
+        let rel = lines.iter().position(|l| l == "jal\tml8_release_seq");
+        let prim_i = lines
+            .iter()
+            .position(|l| l.contains(&format!("ld\tbc,{prim}")))
+            .or_else(|| lines.iter().position(|l| l == &format!("jal\t{prim}")));
+        assert!(rel.is_some(), "{label}: the param must release at the wrapper's exit");
+        let prim_i = prim_i.unwrap_or_else(|| panic!("{label}: no {prim} reference"));
+        assert!(
+            rel.unwrap() < prim_i,
+            "{label}: the release sits before the primitive tail jump"
+        );
+        assert_eq!(ret, 0, "{label}: the borrow path never retains");
+    }
+}

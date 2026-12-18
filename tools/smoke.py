@@ -107,6 +107,25 @@ PROGRAMS = [
     ("m5dirl.ml8",  "M5DIRL.NP", None),   # C-3: repeated Dir.list — close fix must not disturb re-listing
     ("m5rc256.ml8", "M5RC256.NP", None),  # M-1: retain/release at rc >= 256 (poke-and-read rc field)
     ("m5frz.ml8",   "M5FRZ.NP",  None),   # m-2: read f 0 on a CLOSED handle -> Ok empty (ruling pin)
+    # -- F-3 regression witnesses (tail-consumed Dir.list shapes). F-3 was the
+    # OPEN critical-class defect at M5 acceptance: a tail-consumed Dir.list
+    # result corrupted the heap (the tag-dispatch destructor's stale-T fall-
+    # through — fixed as F-1 at M5.1 — phantom-released the retained list head
+    # when the pre-jump release ran while the head's rc was still 2). Pre-fix
+    # these shapes degraded to "<n> 65535" / crashed / hung; post-fix exact.
+    ("f3t1.ml8",    "F3T1.NP",   None),   # F-3: tail x1
+    ("f3t2.ml8",    "F3T2.NP",   None),   # F-3: tail x2 (the original repro shape)
+    ("f3tq.ml8",    "F3TQ.NP",   None),   # F-3: tail x1 -> non-tail x1 (single-tail poison)
+    ("f3fc.ml8",    "F3FC.NP",   None),   # F-3: folded multi-closure Dir consumers (the gated shape)
+    ("f3t5.ml8",    "F3T5.NP",   "--heap 8192"),  # F-3: tail x5 under heap pressure (reuse mandatory)
+    # -- M5.2 regression witness (the raw-builtin heap-ownership leak class,
+    # the F-3 secondary finding): repeated Dir.list under heap pressure. Pre-
+    # fix every call leaked its path buffer + dir struct + per-entry name
+    # blocks (retain-orphan on the addr_of reads; move-evaporation in the
+    # primitive wrappers) and this trapped OOM; post-fix the blocks return to
+    # the free list and the exact total proves reuse. Verified A/B at exactly
+    # this shape/count (see the M5.2 record in IMPLEMENTATION-PLAN.md).
+    ("m52dirl.ml8", "M52DIRL.NP", "--heap 8192"),
 ]
 
 # Files on disk-base.img.xz (update when the image changes) — the Dir probe's
@@ -149,6 +168,14 @@ EXPECT = {
     24: (None, f"{M5_DIR_COUNT} {M5_DIR_COUNT} {M5_DIR_COUNT}"),  # C-3: identical re-listings
     25: (None, "45-1 44-1"),               # M-1: rc 300 -> retain -> 301 -> release -> 300
     26: (None, "0"),                       # m-2: closed handle, read f 0 -> Ok empty
+    # F-3 regression witnesses (see PROGRAMS above).
+    27: (None, M5_DIR_COUNT),
+    28: (None, f"{M5_DIR_COUNT} {M5_DIR_COUNT}"),
+    29: (None, f"{M5_DIR_COUNT} {M5_DIR_COUNT}"),
+    30: (None, f"{M5_DIR_COUNT} {M5_DIR_COUNT} {2 * int(M5_DIR_COUNT)}"),
+    31: (None, " ".join([M5_DIR_COUNT] * 5)),
+    # M5.2 witness (see PROGRAMS above): ten listings summed under --heap 8192.
+    32: (None, str(10 * int(M5_DIR_COUNT))),
 }
 
 

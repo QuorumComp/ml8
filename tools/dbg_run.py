@@ -17,7 +17,9 @@ EMU = os.environ.get("HC800_EMULATOR", os.path.join(ROOT, "emulator", "_build", 
 FW = os.path.join(ROOT, "hc800", "firmware")
 FONT = os.path.join(ROOT, "hc800", "data", "font.bin")
 DISK = os.path.join(ROOT, "sdcc", "support", "regression", "ports", "rc8", "disk-base.img.xz")
-ML8 = os.path.join(ML8ROOT, "target", "debug", "ml8")
+# ML8_BIN overrides the compiler binary (F-3 investigation: A/B against a
+# pre-fix build); default is the repo's debug build.
+ML8 = os.environ.get("ML8_BIN", os.path.join(ML8ROOT, "target", "debug", "ml8"))
 
 
 def main():

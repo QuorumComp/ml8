@@ -1,0 +1,12 @@
+(* f3t2.ml8 — F-3 regression witness: tail-consumed Dir.list x2
+   (the original repro shape, `rt2` in the investigation scratch).
+   Pre-fix: "14 65535" (the m-1 dir_Error check surfacing the corrupted
+   second scan) or a machine crash; post-fix: both counts exact. *)
+let count (r : result (list (string * u32 * bool)) sys_error) =
+    match r with
+    | Ok l -> List.length l
+    | Error e -> 65535
+let main = fun () ->
+    (Print.u16 (count (Dir.list "./"));
+     Print.char ' ';
+     Print.u16 (count (Dir.list "./")))

@@ -1,0 +1,18 @@
+(* f3t5.ml8 — F-3 regression witness: tail x5 under heap pressure
+   (--heap 8192). The edr shape: repeated tail-consumed listings whose
+   cumulative allocation far exceeds the heap, so free-list REUSE is
+   mandatory across all five listings — absorbed corruption in the free
+   list (the pre-fix failure mode: cycles, overlapping blocks, orphaned
+   nodes) surfaces fast under pressure as a hang, a crash, a degraded
+   count (65535), or an OOM trap instead of the exact output. Post-fix:
+   five identical counts. *)
+let count (r : result (list (string * u32 * bool)) sys_error) =
+    match r with
+    | Ok l -> List.length l
+    | Error e -> 65535
+let main = fun () ->
+    (Print.u16 (count (Dir.list "./")); Print.char ' ';
+     Print.u16 (count (Dir.list "./")); Print.char ' ';
+     Print.u16 (count (Dir.list "./")); Print.char ' ';
+     Print.u16 (count (Dir.list "./")); Print.char ' ';
+     Print.u16 (count (Dir.list "./")))

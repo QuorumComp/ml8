@@ -2,21 +2,45 @@
 
 Relocated at M5 acceptance (2026-12-18) from ad-hoc scratch (`tools/repro_*.ml8`,
 `~/.local/tmp/m5res/`). These are the repro/characterization probes for the
-**F-3 residual defect** (OPEN, pre-existing M4 baseline — see the M5 acceptance
-record in `IMPLEMENTATION-PLAN.md`): heap corruption following TAIL-CALL
-consumption of a `Dir.list` result.
+F-3 defect (heap corruption following TAIL-CALL consumption of a `Dir.list`
+result — see the M5 acceptance record in `IMPLEMENTATION-PLAN.md`).
+
+**Status: F-3 CLOSED 2026-12-18** — root cause confirmed as F-1's phantom-arm
+double release (the tail shape's pre-jump release runs while the retained list
+head is still rc=2, so the dtor's non-dying decrement leaves T=1 = the Error
+tag; the fall-through chain then re-released the live head through the wrong
+family). The decisive fix is the M5.1 F-1 chain exit (attribution experiment:
+a pre-fix tree carrying only the plans.rs change reproduces the fixed
+behavior). Full record: `IMPLEMENTATION-PLAN.md` F-3 investigation. The
+permanent regression witnesses now live in `tools/smoke/` (f3t1/f3t2/f3tq/
+f3fc/f3t5); the probes below are the investigation corpus, kept for the
+evidence trail.
 
 **None of these programs is wired into any harness** (`cargo test`,
-`tools/smoke.py`): the defect shapes fail or corrupt by design and must not
-join the suite. Run them manually with `tools/dbg_run.py` when the F-3
-instrumented root-cause investigation (an M6 prerequisite) needs them.
+`tools/smoke.py`): the defect shapes fail or corrupt on pre-fix builds by
+design and must not join the suite. Run them manually with `tools/dbg_run.py`
+(`ML8_BIN=<compiler>` selects the build under test) when investigating.
+
+**Long-stem caveat (reviewer LOW L4):** the kernel stages only short NP
+stems — a stem over 7 characters draws `Error 03: Not available` at launch
+(recorded boundary: the whole ≤7-char battery stages fine; an 8-char stem
+already fails — M5.2 record, residual 4). `repro_tail2` / `repro_nontail2` /
+`repro_tail_then_manual` stage as `REPRO_TAIL2` / `REPRO_NONTAIL2` /
+`REPRO_TAIL_THEN_MANUAL` (11 / 14 / 22 characters) and trap before their
+verdict prints: copy each to a short-stem alias (e.g. `rt2.ml8`, ≤7 chars)
+before running under `dbg_run.py` / `dbg_run_patched.py`, and read any Error
+03 as a staging artifact, not a probe result.
 
 | Probe | Shape | Role in the characterization |
 |---|---|---|
-| `repro_tail2.ml8` | tail-consumer ×2 `Dir.list` | the residual defect shape itself (`2tail` in scratch) |
-| `repro_nontail2.ml8` | non-tail consumer ×2 | control — documented clean |
+| `repro_tail2.ml8` | tail-consumer ×2 `Dir.list` | the residual defect shape itself (`2tail` in scratch) — pre-fix `14 65535`, post-fix `14 14` |
+| `repro_nontail2.ml8` | non-tail consumer ×2 | control — clean on both builds (`14 14`): the non-tail release runs after the walk left every cell rc=1, so the phantom hits the immortal no-op guard |
 | `repro_tail_then_manual.ml8` | tail-consumed listing, then manual open+scan with NO mid-scan client allocation | isolation — the manual scan stays clean |
-| `q1.ml8` | tail ×1 → non-tail ×1 | single-tail poison — does ONE tail consumption poison the heap? |
-| `e1.ml8` | kernel-free Dir-like churn (Bytes.create + String.of_bytes + tuple cons), tail ×2 | discriminator — corruption here would put the defect in pure codegen/RC, no syscalls |
-| `e2.ml8` | as e1 but with `List.rev` per listing | discriminator variant (reversed spine) |
-| `e3.ml8` | pure-ml8 + a 280-byte block held across the build + a mid-build syscall (`kernel_version`), tail ×2 | adds the Dir-struct-sized resident block and a syscall to the kernel-free shape |
+| `q1.ml8` | tail ×1 → non-tail ×1 | single-tail poison — does ONE tail consumption poison the heap? Pre-fix `14 65535`, post-fix `14 14` |
+| `t5.ml8` | tail ×5 (the `edr` shape) | stress — pre-fix: `Illegal Instruction at $179F` (hangs/crashes are the free-list-cycle/wild-link signatures); post-fix: `14 14 14 14 14` |
+| `show1.ml8` | tail-consumer → show-consumer → tail-consumer | multi-consumer Dir shape — pre-fix lost all 14 entries (`14 \| 0 \| 14`); post-fix prints the full listing |
+| `e1.ml8` | kernel-free Dir-like churn (Bytes.create + String.of_bytes + tuple cons), tail ×2 | discriminator — clean on BOTH builds (`41 41`): the phantom fires here too, but the corrupted continuation stayed dormant in this layout (the subsequent allocations fit before reaching the corrupted link) — the "layout luck" the M5 record noted, now explained |
+| `e2.ml8` | as e1 but with `List.rev` per listing | discriminator variant (reversed spine) — clean on both (`41 41`) |
+| `e3.ml8` | pure-ml8 + a 280-byte block held across the build + a mid-build syscall (`kernel_version`), tail ×2 | adds the Dir-struct-sized resident block and a syscall to the kernel-free shape — clean on both (`41 4100`) |
+| `f3w2.ml8` | tail-consumed Dir.list, then a free-list integrity walk | the instrumented walker. NOTE: its pure-source marker blocks never reach the free list (a `raw.addr_of` read of a heap binder retains-orphan / move-evaporates it — the leak-class finding in the F-3 record), so the source-level seeds only walk the leaked marker's rc word (v1/v2 verdict artifact: `mn=1`). Use `dbg_run_patched.py` for the seeding instrument of record: it rewrites the emitted asm so both walks seed from `ml8_free_head`'s VALUE. HEAD verdict: 55-node chain, bad=0, all nodes inside the heap window; pre-fix: machine death mid-walk. |
+| `dbg_run_patched.py` | — | INVESTIGATION-ONLY runner (scratch asm rewrite, never touches the compiler or anything shipped): dbg_run.py + the free-head seeding patch. Beware the emission idiom: `ld ft,label` loads the label ADDRESS (immediate); the word-load idiom the emitter itself uses in `ml8_alloc` is `ld bc,label` / `ld ft,(bc)`. |

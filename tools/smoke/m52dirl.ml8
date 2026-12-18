@@ -1,0 +1,23 @@
+(* m52dirl.ml8 — M5.2 regression witness: repeated Dir.list under heap
+   pressure (--heap 8192). The raw-builtin leak class (the F-3 secondary
+   finding) made EVERY Dir.list call leak its path buffer + dir struct +
+   per-entry name blocks: the branch reads of pb/db through raw.addr_of
+   retained (+1) while the region-tail release fired once for the binder's
+   own reference (retain-orphan — net rc=1 forever), and the compiled
+   wrappers over the heap-arg primitives moved their owned parameter into
+   the hand-written routine (move-evaporation — no release anywhere).
+   Cumulative allocation across the ten listings therefore far exceeded the
+   heap and the run trapped OOM (verified pre-fix at exactly this shape).
+   With the borrow discipline every call returns its blocks to the free
+   list, so the loop completes and the exact total (10 x entry-count) IS
+   the reuse evidence. Consumer shape: the verified non-tail count
+   (m5dirl). Expected output: 10 * M5_DIR_COUNT (harness-computed);
+   pre-fix: "ml8: out of memory" on the UART capture. *)
+let count (r : result (list (string * u32 * bool)) sys_error) =
+    match r with
+    | Ok l -> let n = List.length l in n
+    | Error e -> 65535
+let rec loop (i : u16) (acc : u16) =
+    if i = 0 then acc else loop (i - 1) (acc + count (Dir.list "./"))
+let main = fun () ->
+    (Print.u16 (loop 10 0); Print.char '\n')

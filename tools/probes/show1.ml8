@@ -1,0 +1,28 @@
+(* F-3 investigation — tail-consumer then show-consumer then tail-consumer
+   (the multi-consumer Dir shape that crashed pre-fix with Illegal Instruction).
+   NOT part of any harness; run manually via tools/dbg_run.py (ML8_BIN for A/B).
+   Healthy expectation: "14", then 14 "NAME SIZE" lines, then "0" (showll's
+   base value), then "14". *)
+let rec showll (l : list (string * u32 * bool)) =
+    match l with
+    | [] -> (0 : u16)
+    | (nm, sz, dr) :: t ->
+        ((Print.string nm); (Print.char ' '); (Print.u32 sz); (Print.char '\n');
+         showll t)
+
+let count (r : result (list (string * u32 * bool)) sys_error) =
+    match r with
+    | Ok l -> List.length l
+    | Error e -> 65535
+
+let showc (r : result (list (string * u32 * bool)) sys_error) =
+    match r with
+    | Ok l -> showll l
+    | Error e -> 0
+
+let main = fun () ->
+    (Print.u16 (count (Dir.list "./"));
+     Print.char '\n';
+     Print.u16 (showc (Dir.list "./"));
+     Print.char '\n';
+     Print.u16 (count (Dir.list "./")))

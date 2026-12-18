@@ -1,0 +1,16 @@
+(* f3t1.ml8 — F-3 regression witness: ONE tail-consumed Dir.list.
+
+   The F-3 defect (M5 acceptance, root-caused at M5.1-era investigation):
+   a tail-consumed `Dir.list` result corrupted the heap — the tag-dispatch
+   destructor's stale-T fall-through (F-1) phantom-released the retained
+   list head when the pre-jump release ran while the head's rc was still 2.
+   Pre-fix this shape printed "14 65535" (second listing degraded) or
+   crashed; post-fix it is clean. This probe pins the single-tail shape:
+   the listing count must print exactly (the count adapts to the staged
+   image via the harness's M5_DIR_COUNT expectation). *)
+let count (r : result (list (string * u32 * bool)) sys_error) =
+    match r with
+    | Ok l -> List.length l
+    | Error e -> 65535
+let main = fun () ->
+    Print.u16 (count (Dir.list "./"))

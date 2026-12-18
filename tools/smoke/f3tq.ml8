@@ -1,0 +1,16 @@
+(* f3tq.ml8 — F-3 regression witness: tail x1 then NON-tail x1
+   (the q1 single-tail-poison shape). ONE tail consumption must not
+   poison the heap for the next scan: pre-fix the second (non-tail)
+   listing degraded to 65535 ("14 65535"); post-fix both counts exact. *)
+let cntT (r : result (list (string * u32 * bool)) sys_error) =
+    match r with
+    | Ok l -> List.length l
+    | Error e -> 65535
+let cntN (r : result (list (string * u32 * bool)) sys_error) =
+    match r with
+    | Ok l -> let z = List.length l in z
+    | Error e -> 65535
+let main = fun () ->
+    (Print.u16 (cntT (Dir.list "./"));
+     Print.char ' ';
+     Print.u16 (cntN (Dir.list "./")))

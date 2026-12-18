@@ -1,0 +1,23 @@
+(* f3fc.ml8 — F-3 regression witness: FOLDED MULTI-CLOSURE Dir consumer.
+   The gated shape from the M5 acceptance disposition (folded multi-consumer
+   Dir/result shapes): a tail-consumed count, then TWO fold_left calls over
+   fresh listings whose combining closures CAPTURE a value (real closure
+   records with env cells — the closure-decomposition path: every argument
+   evaluated into its own temp, the outermost call keeps the tail mark).
+   k=1 sums one per entry (= the count); k=2 sums two per entry (= 2N).
+   Pre-fix family damage (phantom head release / free-list poison) surfaces
+   here as a wrong sum, a crash, or a degraded listing (65535). *)
+let count (r : result (list (string * u32 * bool)) sys_error) =
+    match r with
+    | Ok l -> List.length l
+    | Error e -> 65535
+let fcount (k : u16) (r : result (list (string * u32 * bool)) sys_error) =
+    match r with
+    | Ok l -> List.fold_left (fun a _ -> a + k) 0 l
+    | Error e -> 65535
+let main = fun () ->
+    (Print.u16 (count (Dir.list "./"));
+     Print.char ' ';
+     Print.u16 (fcount 1 (Dir.list "./"));
+     Print.char ' ';
+     Print.u16 (fcount 2 (Dir.list "./")))

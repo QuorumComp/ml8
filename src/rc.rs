@@ -19,6 +19,30 @@
 //!   borrow. Pattern-extraction outputs are **borrow binders** (the block
 //!   owns its fields; an extraction aliases one — reads of them retain, they
 //!   are never moved and never released).
+//! - **Non-consuming callees BORROW their heap arguments** (M5.2 — the
+//!   raw-builtin leak class): a call whose target is a hand-written runtime
+//!   routine — a `raw` namespace member or an `__ml8_*` internal primitive
+//!   (brief §3.4) — never releases its arguments, so their heap arguments are
+//!   borrowed, not consumed: an existing-owner read (a let/parameter binder
+//!   cell, a pattern-extraction output, a field projection, an immortal
+//!   static, a mutable-global cell) stays PLAIN — no move (which would
+//!   evaporate the owner's release), no retain (which would orphan +1) — and
+//!   the owner's own reference releases at its normal scope exit exactly as
+//!   if the call were not there. A FRESH owned value in such an argument
+//!   position (a call result, a constructor/tuple/closure record, a compound
+//!   expression) is bound to a synthesized temp through the standard let
+//!   discipline (the hoist below), so the block is owned and released by the
+//!   region machinery instead of evaporating; in the canonical
+//!   `let p = raw.addr_of (fresh) in body` shape the temps are hoisted
+//!   OUTSIDE the whole binding so they outlive `body` — every use of the
+//!   returned address inside `body` sees a live buffer. The address a
+//!   non-consuming call returns is a BORROW: the caller must keep the buffer
+//!   alive while using it (the runtime cannot check this — `raw` is the
+//!   unchecked boundary; brief §3.4). Every other direct target keeps the
+//!   consuming discipline above: compiled stdlib/user functions (parameters
+//!   owned by the callee, released at its exit), extern wrappers (scalar-only
+//!   types — M2 — so no heap argument exists) and the standalone-path
+//!   namespace imports (external objects own their contract).
 //! - **Statics**: `rc = 0` values (string literals, nullary static blocks)
 //!   take the same ops where heap-typed — runtime no-ops while `rc == 0`
 //!   (brief §3.3). Immediates (all-nullary ADT tag bytes) take no ops
@@ -282,6 +306,29 @@ fn count_uses(e: &CoreExpr, uses: &mut HashMap<LocalId, u32>) {
     });
 }
 
+/// M5.2: does this expression produce a FRESH owned heap value — as opposed
+/// to reading an existing owner that outlives the call? The borrowable shapes
+/// are exactly the reads of something with its own lifetime: a local binder's
+/// cell (a tracked let/parameter/extraction binder or a pass temp), a field
+/// projection of another block, an immortal static (`Str`, payload-type
+/// `CtorNullary` — `rc = 0`), or a mutable-global cell (a permanent root).
+/// Everything else heap-typed — call results, constructor/tuple/closure
+/// records, compound expressions — yields a value nobody owns yet: under a
+/// non-consuming callee ([`RcCtx::callee_borrows_args`]) it must be bound to
+/// a temp (the hoist) so the region's release discipline reaches it; inline it
+/// would evaporate exactly like a moved binder.
+fn fresh_heap_arg(e: &CoreExpr) -> bool {
+    needs_rc(e.ty())
+        && !matches!(
+            e,
+            CoreExpr::Var { .. }
+                | CoreExpr::Project { .. }
+                | CoreExpr::Str { .. }
+                | CoreExpr::CtorNullary { .. }
+                | CoreExpr::GlobalRead { .. }
+        )
+}
+
 // ---------------------------------------------------------------------------
 // The transformation context
 // ---------------------------------------------------------------------------
@@ -293,6 +340,17 @@ struct Binder {
     owned: bool,
     name: String,
     ty: CoreType,
+}
+
+/// M5.2 — the fresh-argument spine shape at a let binding's value, found BY
+/// REFERENCE (nothing is cloned while detecting): the spine's temp lets in
+/// source order plus the innermost non-consuming call that reads one of
+/// them. See [`RcCtx::detect_fresh_spine`] / [`RcCtx::tx_let_fresh_spine`].
+struct FreshSpine<'a> {
+    /// The spine's temp lets in source order: (local, name, value, span).
+    temps: Vec<(&'a LocalId, &'a str, &'a CoreExpr, &'a Span)>,
+    /// The innermost node — the non-consuming call reading a spine temp.
+    app: &'a CoreExpr,
 }
 
 struct RcCtx {
@@ -451,6 +509,19 @@ impl RcCtx {
         match e {
             // -- structural ------------------------------------------------------
             CoreExpr::Let { local, name, value, body, ty, span } => {
+                // M5.2 lifetime strengthening: the canonical raw-builtin
+                // idiom `let p = raw.addr_of (Bytes.create n) in body` —
+                // mono tempes the fresh argument, and the temp's release must
+                // cover the WHOLE body (every use of the returned address
+                // sees a live buffer), not stop at the call. The spine flow
+                // below binds the temp around the binding; it transforms
+                // every piece exactly once BY REFERENCE and rebuilds the
+                // output nodes from the transformed parts — no input clone,
+                // so deep bodies (F4 constructor chains) never drive
+                // recursion here.
+                if let Some(spine) = self.detect_fresh_spine(value.as_ref()) {
+                    return self.tx_let_fresh_spine(&spine, local, name, body, ty, *span, own, exit);
+                }
                 let mut v = self.tx(value, true, false)?;
                 let span_v = v.span();
                 v = self.tx_own_expr(v, span_v);
@@ -927,6 +998,229 @@ impl RcCtx {
         }
     }
 
+    /// M5.2 (brief §3.4 ownership rule): does this callee's runtime routine
+    /// BORROW its heap arguments instead of consuming them? The hand-written
+    /// runtime helpers never release their arguments: the `raw` namespace
+    /// members and the `__ml8_*` internal primitives. Every other direct
+    /// target consumes per the standard discipline — compiled stdlib/user
+    /// functions (`CoreCallee::Func`: parameters are owned by the callee and
+    /// released at its exit), extern wrappers (`CoreCallee::Extern`: scalar-only
+    /// types, M2 — no heap argument can exist), computed function values
+    /// (`CoreCallee::Value`: always compiled code), and the standalone-path
+    /// namespace imports (a `CoreCallee::Builtin` with another namespace: an
+    /// external object provides the target and owns its contract — the
+    /// consuming semantics stand). Flat conversions never reach a call node
+    /// (they are `CoreExpr::Convert`, scalar endpoints — no RC anywhere).
+    fn callee_borrows_args(&self, callee: &CoreCallee) -> bool {
+        match callee {
+            CoreCallee::Builtin { builtin } => {
+                let b = &self.prog.builtins[*builtin as usize];
+                b.primitive || b.ns.as_deref() == Some("raw")
+            }
+            _ => false,
+        }
+    }
+
+    /// M5.2: rewrite the argument list of a non-consuming call for the borrow
+    /// discipline. Every FRESH owned heap argument ([`fresh_heap_arg`]) slot
+    /// becomes a read of a synthesized temp (source order); every other slot —
+    /// an existing-owner read or a scalar — stays inline unchanged. Returns
+    /// `(new_args, temps)`: the caller binds the `temps` around the call with
+    /// real `Let` nodes routed back through [`Self::tx`], so each temp gets the
+    /// standard let discipline (owning binder, region-tail release,
+    /// exclusive-branch bookkeeping) and the block outlives the call.
+    fn split_fresh_args(&mut self, args: &[CoreExpr], span: Span) -> (Vec<CoreExpr>, Vec<(LocalId, CoreExpr)>) {
+        let mut temps: Vec<(LocalId, CoreExpr)> = vec![];
+        let mut new_args: Vec<CoreExpr> = Vec::with_capacity(args.len());
+        for a in args {
+            if fresh_heap_arg(a) {
+                let t = self.fresh_temp();
+                let aty = a.ty().clone();
+                temps.push((t, a.clone()));
+                new_args.push(CoreExpr::Var { local: t, name: format!("_a{t}"), ty: aty, span });
+            } else {
+                new_args.push(a.clone());
+            }
+        }
+        (new_args, temps)
+    }
+
+    /// M5.2 — the fresh-argument spine shape at a let binding's value, found
+    /// BY REFERENCE (nothing is cloned while detecting). See [`FreshSpine`]
+    /// and [`Self::tx_let_fresh_spine`].
+    ///
+    /// Detect the spine shape: the value is a non-empty Let spine whose
+    /// innermost node is a NON-CONSUMING call ([`Self::callee_borrows_args`])
+    /// that reads at least one spine temp's heap value as an argument (the
+    /// fresh/temp class the borrow discipline governs — a scalar-only call or
+    /// a consuming callee has no lifetime question and takes the untouched
+    /// path). Detection borrows only; the fire path transforms by reference.
+    fn detect_fresh_spine<'a>(&self, value: &'a CoreExpr) -> Option<FreshSpine<'a>> {
+        let mut temps: Vec<(&LocalId, &str, &CoreExpr, &Span)> = vec![];
+        let mut inner = value;
+        while let CoreExpr::Let { local: sl, name: sn, value: sv, body: sb, span: ss, .. } = inner {
+            temps.push((sl, sn, sv, ss));
+            inner = &**sb;
+        }
+        if temps.is_empty() {
+            return None;
+        }
+        let app = match inner {
+            CoreExpr::App { callee, .. } if self.callee_borrows_args(callee) => inner,
+            _ => return None,
+        };
+        let feeds = match app {
+            CoreExpr::App { args, .. } => args.iter().any(|a| match a {
+                CoreExpr::Var { local: al, ty: aty, .. } | CoreExpr::Project { target: al, ty: aty, .. } => {
+                    needs_rc(aty) && temps.iter().any(|(tl, _, _, _)| **tl == *al)
+                }
+                _ => false,
+            }),
+            _ => false,
+        };
+        if !feeds {
+            return None;
+        }
+        Some(FreshSpine { temps, app })
+    }
+
+    /// M5.2 lifetime strengthening — the fire path for [`Self::detect_fresh_spine`].
+    ///
+    /// Binds the spine temps around the WHOLE binding, mirroring the Let
+    /// case's own discipline, and rebuilds the output nodes from the
+    /// transformed pieces — every input piece is transformed exactly once,
+    /// BY REFERENCE (`tx` takes `&CoreExpr`), so no deep clone ever happens
+    /// and F4 chain-depth bodies stay iterative:
+    ///
+    /// 1. each spine value transforms in own position (as a Let value would);
+    ///    heap-typed ones register an owning binder + exits entry;
+    /// 2. the call transforms (its spine-temp arguments take the BORROW path
+    ///    — plain reads: the temps keep their references);
+    /// 3. the binding's own value-side bookkeeping follows the Let case
+    ///    (own-position transform result → binder + exits when heap-typed);
+    /// 4. the body transforms with the temps AND the binding on `exits` —
+    ///    exit points inside the body release them (region-exit timing);
+    /// 5. after the body: the exits entries pop (LIFO), and at a non-exit
+    ///    position any still-owned binder gets the standard release wrap —
+    ///    the block lives until the end of the enclosing statement;
+    /// 6. the output stack `Let(s1) … Let(sk) Let(binding)` is rebuilt from
+    ///    the transformed values (evaluation order unchanged: spine values,
+    ///    call, body).
+    ///
+    /// The address a non-consuming call returns is a BORROW: the caller must
+    /// keep the buffer alive while using it past the binding's scope (brief
+    /// §3.4 — the runtime cannot check this; `raw` is the unchecked boundary).
+    #[allow(clippy::too_many_arguments)]
+    fn tx_let_fresh_spine(
+        &mut self,
+        spine: &FreshSpine,
+        local: &LocalId,
+        name: &str,
+        body: &CoreExpr,
+        ty: &CoreType,
+        span: Span,
+        own: bool,
+        exit: bool,
+    ) -> Result<CoreExpr, CoreError> {
+        // 1. The spine temps, in source order (mirrors the Let case's value
+        //    handling + binder registration). Only heap-typed temps register
+        //    (a scalar temp is a plain binding — no binder, no exits entry).
+        let mut spine_values: Vec<CoreExpr> = Vec::with_capacity(spine.temps.len());
+        let mut spine_exits: Vec<LocalId> = vec![];
+        let mut dying: Vec<LocalId> = vec![];
+        for &(sl, _sn, sv, _ss) in &spine.temps {
+            let vi = self.tx(sv, true, false)?;
+            let span_v = sv.span();
+            let vi = self.tx_own_expr(vi, span_v);
+            if needs_rc(vi.ty()) {
+                self.push_binder(*sl, true, _sn, vi.ty());
+                self.exits.push(*sl);
+                spine_exits.push(*sl);
+                dying.push(*sl);
+            }
+            spine_values.push(vi);
+        }
+        // 2. The call (the binding's new value): own position, never exit —
+        //    exactly how the Let case transforms its value.
+        let mut app = self.tx(spine.app, true, false)?;
+        let span_app = spine.app.span();
+        app = self.tx_own_expr(app, span_app);
+        // 3. The binding's own binder bookkeeping (Let case, verbatim shape).
+        let heap = needs_rc(app.ty());
+        if heap {
+            self.push_binder(*local, true, name, app.ty());
+            self.exits.push(*local);
+            dying.push(*local);
+        }
+        // 4. The body — the spine temps AND the binding ride `exits` through
+        //    it, so every exit point inside releases them (region-exit
+        //    timing) while plain evaluations see live buffers.
+        let mut b = self.tx(body, own, exit)?;
+        // 5. Pop LIFO — exactly the entries this flow pushed (the binding
+        //    first, then the heap-typed spine temps in reverse; scalar temps
+        //    never pushed), then the non-exit release wrap: the standard "dies
+        //    when the body completes" timing for every still-owned binder of
+        //    this node.
+        if heap {
+            self.exits.pop();
+        }
+        for &l in spine_exits.iter().rev() {
+            let popped = self.exits.pop();
+            debug_assert_eq!(popped, Some(l), "spine exits must pop LIFO");
+        }
+        if !exit {
+            // Binder-map asymmetry vs the plain Let case (reviewer INFO I1,
+            // recorded harmless — comment only, no behavioural change): the
+            // plain Let path REMOVES the local from `binders` after building
+            // its release wrap; `take_releases` here only flips owned=false
+            // and leaves the (now unowned) entry in the map. Harmless
+            // because local ids are unique (no shadowing), `is_owned` reads
+            // false for the stale entry, and nothing downstream re-owns it —
+            // the leftover entry is inert.
+            if let Some(rel) = self.take_releases(&dying) {
+                let t = self.fresh_temp();
+                let ty_wrap = ty.clone();
+                let ty_var = ty.clone();
+                b = CoreExpr::Let {
+                    local: t,
+                    name: format!("_x{t}"),
+                    value: Box::new(b),
+                    body: Box::new(CoreExpr::Sequence {
+                        lhs: Box::new(rel),
+                        rhs: Box::new(CoreExpr::Var { local: t, name: format!("_x{t}"), ty: ty_var, span }),
+                        ty: ty_wrap.clone(),
+                        span,
+                    }),
+                    ty: ty_wrap,
+                    span,
+                };
+            }
+        }
+        // 6. Rebuild the output stack from the transformed pieces.
+        let mut acc = CoreExpr::Let {
+            local: *local,
+            name: name.to_string(),
+            value: Box::new(app),
+            body: Box::new(b),
+            ty: ty.clone(),
+            span,
+        };
+        for ((sl, sn, _sv, ss), vi) in spine.temps.iter().zip(spine_values.into_iter()).rev() {
+            acc = CoreExpr::Let {
+                local: **sl,
+                name: (*sn).to_string(),
+                value: Box::new(vi),
+                body: Box::new(acc),
+                // Let.ty = the let expression's type = its body's type; the
+                // whole stack shares the original binding's type (the same
+                // stamping mono's own `wrap_lets` applies).
+                ty: ty.clone(),
+                span: **ss,
+            };
+        }
+        Ok(acc)
+    }
+
     /// Application: argument transformation, env-cell ownership, and the
     /// tail-call pre-jump protocol for marked calls.
     fn tx_app(
@@ -939,13 +1233,55 @@ impl RcCtx {
         exit: bool,
     ) -> Result<CoreExpr, CoreError> {
         let is_tail = tail != TailMark::NonTail;
+        // M5.2: a non-consuming callee borrows its heap arguments. A FRESH
+        // owned value in an argument position would evaporate (the callee
+        // never releases it), so bind it to a synthesized temp through the
+        // standard let discipline: rewrite the call, wrap it in the temps'
+        // `Let`s and recurse — the Let case then owns the binder, its
+        // region-tail release and the exclusive-branch bookkeeping. The
+        // recursive call sees only temp reads (never fresh again), so this
+        // terminates.
+        if self.callee_borrows_args(callee) && args.iter().any(|a| fresh_heap_arg(a)) {
+            let (new_args, hoists) = self.split_fresh_args(args, span);
+            let mut acc = CoreExpr::App {
+                callee: callee.clone(),
+                args: new_args,
+                tail,
+                ty: ty.clone(),
+                span,
+            };
+            for (t, v) in hoists.into_iter().rev() {
+                acc = CoreExpr::Let {
+                    local: t,
+                    name: format!("_a{t}"),
+                    value: Box::new(v),
+                    body: Box::new(acc),
+                    // Let.ty is the LET expression's type = its body's type:
+                    // every synthesized temp lets the call through unchanged.
+                    ty: ty.clone(),
+                    span,
+                };
+            }
+            return self.tx(&acc, true, exit);
+        }
+        let borrow = self.callee_borrows_args(callee);
         // Arguments: own position, never tail, evaluation order preserved.
+        // Under `borrow` a heap-typed argument is an existing-owner read (the
+        // fresh shapes were hoisted above): the own-position discipline is
+        // suppressed so the read stays PLAIN — no move (which would
+        // evaporate the owner's release into a callee that never releases)
+        // and no retain (which would orphan +1 the same way). The owner keeps
+        // its reference and releases at its normal scope exit. Scalars take
+        // the unchanged path (no RC exists at scalar types).
         let mut arg_exprs = Vec::with_capacity(args.len());
         let mut temps: Vec<(LocalId, CoreExpr)> = vec![];
         for a in args {
-            let at = self.tx(a, true, false)?;
-            let span_a = a.span();
-            let at = self.tx_own_expr(at, span_a);
+            let heap_borrow = borrow && needs_rc(a.ty());
+            let mut at = self.tx(a, !heap_borrow, false)?;
+            if !heap_borrow {
+                let span_a = a.span();
+                at = self.tx_own_expr(at, span_a);
+            }
             if is_tail && !matches!(at, CoreExpr::Move { .. }) && contains_dangerous_read(&at) {
                 // A read the pre-jump releases could invalidate (a heap
                 // binder's cell, or any read through a block): temp it so the

@@ -1,0 +1,95 @@
+(* F-3 investigation — free-list integrity walker probe v2. NOT part of any
+   harness: run manually via tools/dbg_run.py (ML8_BIN for A/B).
+
+   STATUS (F-3 CLOSED 2026-12-18): with the source-level marker seeds this
+   probe's verdict is an artifact — the markers never reach the free list (see
+   the marker-discipline note below and the leak-class finding in the F-3
+   record). The verdict of record comes from dbg_run_patched.py (same probe,
+   emitted-asm seeds rewritten to ml8_free_head's VALUE): HEAD walks a healthy
+   55-node chain (bad=0, all nodes inside the heap window); the pre-fix build
+   dies mid-walk. Kept here as the investigation corpus.
+
+   Shape: tail-consumed Dir.list (the F-3 trigger), then a positive heap-health
+   check: two marker bytes blocks are allocated and released (they thread onto
+   the free list), then the free-list chain is walked FROM both markers with
+   raw.peek8 only — zero allocation during the walk — validating every node:
+     bad := node < $4000 (below the data-bank floor = code/wild region)
+            or node size word > 65531 (impossible payload)
+            or depth cap 250 hit (cycle)
+   Verdict printed: nodes visited, bad count, min node, max node, then a third
+   tail-consumed listing must still work.
+
+   Marker discipline (v2): the markers are read inside an `if` branch, so the
+   RC pass retains rather than moves them (a flat-body single read would MOVE
+   the binder into the raw.addr_of builtin, which does not release — the
+   blocks would never reach the free list and the walk would read their rc=1
+   as a link; that was v1's artifact). The branch tail's non-marked call
+   fires the region-tail releases (exit_wrap), exactly like Dir.list's own
+   pb/db.
+
+   Healthy expectation: "14 N 0 MN MX 14" with N ~ 40-120 and MN/MX inside the
+   32-KiB heap window (ml8_heap .. ml8_heap+$8000, BSS_S >= $4000 — check the
+   map file). Pre-fix expectation: bad > 0 and/or MN below the heap window
+   and/or the final count degrading to 65535 (or a crash). *)
+
+let mutable w_n : u16 = 0
+let mutable w_bad : u16 = 0
+let mutable w_mn : u16 = 65535
+let mutable w_mx : u16 = 0
+
+let rec walk (b : u16) (d : u16) =
+    if d > 250 then
+        w_bad <- w_bad + 1
+    else
+        (let lo = raw.peek8 b in
+         let hi = raw.peek8 (b + 1) in
+         let nx = u8_to_u16 lo + u8_to_u16 hi * 256 in
+         let sz = u8_to_u16 (raw.peek8 (b + 2)) + u8_to_u16 (raw.peek8 (b + 3)) * 256 in
+         (w_n <- w_n + 1);
+         (if (b < 16384) || (sz > 65531) then (w_bad <- w_bad + 1) else ());
+         (w_mn <- (if b < w_mn then b else w_mn));
+         (w_mx <- (if b > w_mx then b else w_mx));
+         (if nx <> 0 then (walk nx (d + 1)) else ()))
+
+let count (r : result (list (string * u32 * bool)) sys_error) =
+    match r with
+    | Ok l -> List.length l
+    | Error e -> 65535
+
+let ident2 (p : u16) (q : u16) = (p, q)
+
+(* Two marker blocks; released via the region-tail exit_wrap when the branch
+   tail's ident2 call fires the exits carry. Bytes-block data sits at
+   block+6 ({rc,size} header + 2-byte length), so node address = addr - 6. *)
+let mkpair () =
+    let a = Bytes.create 8 in
+    let b = Bytes.create 8 in
+    if Bytes.length a > 7 then
+        (let pa = raw.addr_of a in
+         let pb = raw.addr_of b in
+         ident2 pa pb)
+    else
+        ident2 0 0
+
+let f3probe () =
+    match mkpair () with
+    | (pa, pb) ->
+        ((w_n <- 0);
+         (w_bad <- 0);
+         (w_mn <- 65535);
+         (w_mx <- 0);
+         (walk (pa - 6) 0);
+         (walk (pb - 6) 0);
+         (w_n, w_bad, w_mn, w_mx))
+
+let main = fun () ->
+    (Print.u16 (count (Dir.list "./"));
+     Print.char ' ';
+     (match f3probe () with
+      | (n, bad, mn, mx) ->
+          ((Print.u16 n); (Print.char ' ');
+           (Print.u16 bad); (Print.char ' ');
+           (Print.u16 mn); (Print.char ' ');
+           (Print.u16 mx)));
+     Print.char ' ';
+     Print.u16 (count (Dir.list "./")))
