@@ -1,0 +1,20 @@
+let len0 (r : result bytes sys_error) =
+    match r with
+    | Ok b -> Bytes.length b
+    | Error e -> 65535
+
+let ok4 (r : result bytes sys_error) =
+    match r with
+    | Ok b -> Bytes.length b = 4 && Bytes.get b 0 = Some 78
+    | Error e -> false
+
+let main = fun () ->
+    match File.open "ascii" with
+    | Ok f ->
+        let r0 = File.read f 0 in
+        let r4 = File.read f 4 in
+        let _c = File.close f in
+        (Print.u16 (len0 r0);
+         Print.char '-';
+         Print.char (if ok4 r4 then 'Y' else 'N'))
+    | Error e -> Print.string "OPENERR"

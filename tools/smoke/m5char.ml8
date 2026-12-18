@@ -1,0 +1,21 @@
+(* probe C *)
+
+let ok_char () =
+    (Char.to_u8 'A' = 65)
+        && (Char.of_u8 65 = 'A')
+        && Char.is_digit '5'
+        && not (Char.is_digit 'x')
+        && Char.is_alpha 'q'
+        && Char.is_alpha 'Z'
+        && not (Char.is_alpha '1')
+        && Char.is_alnum '7'
+        && not (Char.is_alnum '-')
+        && Char.is_space ' '
+        && Char.is_space '\t'
+        && not (Char.is_space 'a')
+        && Char.is_upper 'A'
+        && not (Char.is_upper 'a')
+        && Char.is_lower 'z'
+        && not (Char.is_lower 'Z')
+let main = fun () ->
+    Print.char (if ok_char () then 'Y' else 'N')

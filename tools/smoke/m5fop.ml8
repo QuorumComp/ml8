@@ -1,0 +1,4 @@
+let main = fun () ->
+    match File.open "ascii" with
+    | Ok f -> (File.close f; Print.string "OK"; Print.newline ())
+    | Error e -> (Print.string "ERR"; Print.newline ())

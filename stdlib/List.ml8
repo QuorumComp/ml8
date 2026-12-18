@@ -1,0 +1,95 @@
+(* List.ml8 — list operations (DESIGN-BRIEF §5). Every traversal is tail
+   recursive or accumulator-based with an iterative reversal: O(1) stack
+   depth per call (brief §3.6/§7 — non-tail recursion lives only a few
+   dozen DE-ring frames deep, so long lists must never recurse per cell).
+   Internal helpers carry the `_` prefix: they are file-local and not
+   exported (the namespace surface is exactly the §5 set). *)
+
+(* _rev_into acc l — walk l consing onto acc: the result is reverse(l)
+   with acc's contents after it. One helper serves rev and append. *)
+let rec _rev_into (acc : list 'a) (l : list 'a) =
+    match l with
+    | [] -> acc
+    | x :: t -> _rev_into (x :: acc) t
+
+let rev (l : list 'a) = _rev_into [] l
+
+let rec _map_acc (f : 'a -> 'b) (acc : list 'b) (l : list 'a) =
+    match l with
+    | [] -> acc
+    | x :: t -> _map_acc f (f x :: acc) t
+
+let map (f : 'a -> 'b) (l : list 'a) = rev (_map_acc f [] l)
+
+let rec _filter_acc (p : 'a -> bool) (acc : list 'a) (l : list 'a) =
+    match l with
+    | [] -> acc
+    | x :: t ->
+        if p x then
+            _filter_acc p (x :: acc) t
+        else
+            _filter_acc p acc t
+
+let filter (p : 'a -> bool) (l : list 'a) = rev (_filter_acc p [] l)
+
+let rec fold_left (f : 'b -> 'a -> 'b) (z : 'b) (l : list 'a) =
+    match l with
+    | [] -> z
+    | x :: t -> fold_left f (f z x) t
+
+(* fold_right via fold_left over the reversed list: f a (f b (f c z)) —
+   every step is a tail call (the naive right-nested recursion would not
+   be). The combining lambda allocates one closure per call. *)
+let fold_right (f : 'a -> 'b -> 'b) (l : list 'a) (z : 'b) =
+    fold_left (fun acc x -> f x acc) z (rev l)
+
+(* length via a tail-recursive counter: `(1 : u16) + length t` would keep
+   a frame per cell alive through the unwinding add — a 300-cell list
+   would exhaust the DE ring (the M5 witness caught exactly that). *)
+let rec _len_acc (acc : u16) (l : list 'a) =
+    match l with
+    | [] -> acc
+    | _ :: t -> _len_acc (acc + 1) t
+
+let length (l : list 'a) = _len_acc 0 l
+
+(* append l1 l2 — _rev_into A B = reverse(B) with A's contents after it,
+   so _rev_into l2 (rev l1) = rev(rev l1) ++ l2 = l1 ++ l2; both phases
+   are tail calls. *)
+let append (l1 : list 'a) (l2 : list 'a) = _rev_into l2 (_rev_into [] l1)
+
+let rec nth (l : list 'a) (n : u16) =
+    match l with
+    | [] -> None
+    | x :: t ->
+        if n = 0 then
+            Some x
+        else
+            nth t (n - 1)
+
+let rec find (p : 'a -> bool) (l : list 'a) =
+    match l with
+    | [] -> None
+    | x :: t ->
+        if p x then
+            Some x
+        else
+            find p t
+
+let rec exists (p : 'a -> bool) (l : list 'a) =
+    match l with
+    | [] -> false
+    | x :: t ->
+        if p x then
+            true
+        else
+            exists p t
+
+let rec for_all (p : 'a -> bool) (l : list 'a) =
+    match l with
+    | [] -> true
+    | x :: t ->
+        if p x then
+            for_all p t
+        else
+            false

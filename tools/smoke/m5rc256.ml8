@@ -1,0 +1,33 @@
+(* m5rc256.ml8 — M5 review M-1 probe: exercise the retain/release
+   primitives at rc >= 256 directly. Poke the block's rc field to 300
+   ($012C), then inside a let-in block: alias b into t1 (the alias
+   ESCAPES to a mutable global so the retain cannot be optimised away;
+   b stays alive via the second alias), print the rc (expect 301 after
+   the retain), and let the block exit release the second alias (the
+   release entry runs at rc=301). TST/CMP write their flags into F —
+   the high half of FT — so before the M-1 reload fixes every operation
+   at rc >= 256 zeroed the high byte: the pre-fix run printed 45-0
+   44-0 (the count collapsed to 300's low byte + 1, then decremented);
+   the fixed run must print 45-1 44-1. Sys.exit keeps the poked-state
+   block out of the normal teardown. *)
+let mutable gb : bytes = Bytes.create 1
+let main = fun () ->
+    let b = Bytes.create 4 in
+    let ptr = raw.addr_of b in
+    (* raw.addr_of yields the FIRST DATA byte (block+6: the bytes/string
+       shape carries a 2-byte length field after the {rc,size} header):
+       the rc field sits at ptr-6 (lo) / ptr-5 (hi). *)
+    let _p1 = raw.poke8 (ptr - 6) 44 in
+    let _p2 = raw.poke8 (ptr - 5) 1 in
+    let _t = (let t1 = b in
+              let t2 = b in
+              (gb <- t1;
+               Print.u8 (raw.peek8 (ptr - 6));
+               Print.char '-';
+               Print.u8 (raw.peek8 (ptr - 5));
+               Print.char ' ';
+               0)) in
+    (Print.u8 (raw.peek8 (ptr - 6));
+     Print.char '-';
+     Print.u8 (raw.peek8 (ptr - 5));
+     Sys.exit ())

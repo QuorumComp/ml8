@@ -1,0 +1,5 @@
+let main = fun () ->
+    match File.read_all "tb196.bin" with
+    | Ok b -> Print.u16 (Bytes.length b)
+    | Error TooLarge -> Print.string "TL"
+    | Error e -> Print.string "-E"

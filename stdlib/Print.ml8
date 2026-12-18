@@ -1,0 +1,47 @@
+(* Print.ml8 — screen output via KCharacterOut (abstract syscall 3,
+   §3.4; `newline` writes '\n'). Decimal rendering: every width funnels
+   through the u32 renderer; the signed widths widen to i32 first, and
+   the negative magnitude is computed in u32 (two's-complement wrap:
+   0 − reinterpret(v) = |v| exactly, the signed minima i8 −128 /
+   i16 −32768 / i32 min included — negating at the source width would
+   wrap). The digit recursion is ≤ 10 deep (bounded non-tail, §7). *)
+
+let char (c : char) =
+    let _r = raw.syscall 3 (u8_to_u16 (char_to_u8 c)) 0 0 in
+    ()
+
+let rec _emit_str (s : string) (i : u16) (n : u16) =
+    if i < n then
+        (char (u8_to_char (__ml8_string_get_byte s i)); _emit_str s (i + 1) n)
+    else
+        ()
+
+let string (s : string) = _emit_str s 0 (String.length s)
+
+let rec _show_u32 (v : u32) =
+    if v < 10 then
+        char (u8_to_char (u32_to_u8 (v + 48)))
+    else
+        (_show_u32 (v / 10); char (u8_to_char (u32_to_u8 ((v mod 10) + 48))))
+
+let rec _show_i32 (v : i32) =
+    if v < 0 then
+        (char '-'; _show_u32 (0 - i32_to_u32 v))
+    else
+        _show_u32 (i32_to_u32 v)
+
+let i8 (x : i8) = _show_i32 (i8_to_i32 x)
+
+let i16 (x : i16) = _show_i32 (i16_to_i32 x)
+
+let i32 (x : i32) = _show_i32 x
+
+let u8 (x : u8) = _show_u32 (u8_to_u32 x)
+
+let u16 (x : u16) = _show_u32 (u16_to_u32 x)
+
+let u32 (x : u32) = _show_u32 x
+
+let newline () =
+    let _r = raw.syscall 3 10 0 0 in
+    ()

@@ -379,12 +379,21 @@ impl ValueInfo {
 ///   is still alive, and the declaration paths drop their scopes first).
 /// - `locals`: the binders of the current lexical scope chain (small:
 ///   shadowing by overwrite; child scopes clone it).
+/// - `module_names` / `intrinsics` (M5): the stdlib-loading layers. While
+///   a stdlib file loads, its own top-level names resolve bare through
+///   `module_names` (file-local: replaced per file, cleared before user
+///   code); the reserved `__ml8_*` primitives resolve through
+///   `intrinsics` (visible to every stdlib file, cleared before user code
+///   — user references are name-resolution errors). Lookup order: locals →
+///   module_names → intrinsics → globals.
 /// - `types` / `ctors` / `namespaces` / `reserved_values`: program-global
 ///   tables behind `Arc` (never lexically scoped).
 #[derive(Clone, Default)]
 pub struct Env {
     globals: Arc<HashMap<String, ValueInfo>>,
     locals: HashMap<String, ValueInfo>,
+    module_names: Arc<HashMap<String, ValueInfo>>,
+    intrinsics: Arc<HashMap<String, ValueInfo>>,
     types: Arc<HashMap<String, Arc<TypeCtor>>>,
     ctors: Arc<HashMap<String, Arc<CtorInfo>>>,
     namespaces: Arc<HashMap<String, HashMap<String, ValueInfo>>>,
@@ -396,9 +405,15 @@ impl Env {
         Env::default()
     }
 
-    /// Look up a value: local binders first (shadowing), then globals.
+    /// Look up a value: local binders first (shadowing), then the stdlib
+    /// loading layers (M5: the current file's bare names, then the
+    /// `__ml8_*` primitives), then the top-level table (+ prelude).
     pub fn lookup_value(&self, name: &str) -> Option<&ValueInfo> {
-        self.locals.get(name).or_else(|| self.globals.get(name))
+        self.locals
+            .get(name)
+            .or_else(|| self.module_names.get(name))
+            .or_else(|| self.intrinsics.get(name))
+            .or_else(|| self.globals.get(name))
     }
 
     /// Does the TOP-LEVEL table hold this name? (Duplicate / reservation
@@ -452,6 +467,21 @@ impl Env {
         self.namespaces.get(ns)
     }
 
+    /// M5: register one member of a namespace table (the stdlib driver
+    /// registers the compiled definitions' members as they load).
+    pub fn insert_ns_member(&mut self, ns: &str, member: String, vi: ValueInfo) {
+        Arc::make_mut(&mut self.namespaces)
+            .entry(ns.to_string())
+            .or_default()
+            .insert(member, vi);
+    }
+
+    /// M5: the whole namespace table view (the combined-path verification
+    /// snapshots it once after the stdlib load).
+    pub fn namespaces_view(&self) -> &HashMap<String, HashMap<String, ValueInfo>> {
+        &self.namespaces
+    }
+
     /// The full constructor table (for the exhaustiveness normalizer).
     pub fn ctor_table(&self) -> &HashMap<String, Arc<CtorInfo>> {
         &self.ctors
@@ -465,6 +495,24 @@ impl Env {
     /// Insert a whole namespace table (prelude construction only).
     pub fn insert_namespace(&mut self, ns: String, members: HashMap<String, ValueInfo>) {
         Arc::make_mut(&mut self.namespaces).insert(ns, members);
+    }
+
+    /// Bind one bare name of the stdlib file currently loading (M5 — the
+    /// file-local layer; the driver replaces/clears it per file).
+    pub fn insert_module_name(&mut self, name: String, vi: ValueInfo) {
+        Arc::make_mut(&mut self.module_names).insert(name, vi);
+    }
+
+    /// Replace the whole stdlib-file layer (empty map = no file loading).
+    pub fn set_module_names(&mut self, names: HashMap<String, ValueInfo>) {
+        self.module_names = Arc::new(names);
+    }
+
+    /// Replace the whole intrinsics layer (the `__ml8_*` primitives while
+    /// the stdlib loads; empty before/after — user code never resolves
+    /// them).
+    pub fn set_intrinsics(&mut self, names: HashMap<String, ValueInfo>) {
+        self.intrinsics = Arc::new(names);
     }
 
     /// Reserve a value name against top-level redefinition.
@@ -512,10 +560,38 @@ pub const NAMESPACES: [&str; 12] = [
 const INT_NAMES: [&str; 6] = ["i8", "i16", "i32", "u8", "u16", "u32"];
 
 /// Build the compiler-provided prelude: ADTs + constructors, flat
-/// conversions and the namespace signature tables. Type variables inside
-/// scheme bodies are allocated here (and never unified — prelude schemes are
-/// only ever *instantiated*, never used directly).
+/// conversions and the namespace signature tables — the STANDALONE path:
+/// every namespace table is installed as builtin targets (the M3/M4
+/// `ml8_ns_*` interface). The M5 combined path uses
+/// [`build_prelude_combined`]. Type variables inside scheme bodies are
+/// allocated here (and never unified — prelude schemes are only ever
+/// *instantiated*, never used directly).
 pub fn build_prelude(typer: &mut Typer) -> Env {
+    let (mut env, sigs) = build_prelude_base(typer);
+    for (ns, members) in sigs {
+        env.insert_namespace(ns, members);
+    }
+    env
+}
+
+/// M5 combined path (stdlib compiled by the same pipeline): the prelude as
+/// above, but ONLY the `raw` namespace is installed for resolution — the
+/// other eleven are supplied by the compiled stdlib definitions (their
+/// members register as real top-level bindings). Returns the full expected
+/// signature tables for [`crate::stdlib::verify_signatures`].
+pub fn build_prelude_combined(typer: &mut Typer) -> (Env, HashMap<String, HashMap<String, ValueInfo>>) {
+    let (mut env, sigs) = build_prelude_base(typer);
+    if let Some(raw) = sigs.get("raw") {
+        env.insert_namespace("raw".to_string(), raw.clone());
+    }
+    (env, sigs)
+}
+
+/// The prelude without any namespace installation: ADTs + constructors,
+/// flat conversions, reserved names, plus the expected §5 signature tables
+/// (not installed — the callers decide: [`build_prelude`] installs all,
+/// [`build_prelude_combined`] installs `raw` only).
+fn build_prelude_base(typer: &mut Typer) -> (Env, HashMap<String, HashMap<String, ValueInfo>>) {
     let mut env = Env::new();
     let mut globals: HashMap<String, ValueInfo> = HashMap::new();
     let mut types: HashMap<String, Arc<TypeCtor>> = HashMap::new();
@@ -605,10 +681,9 @@ pub fn build_prelude(typer: &mut Typer) -> Env {
     env.set_ctors(ctors);
     env.reserve_names(&reserved);
 
-    // -- namespaces (brief §5 signatures; qualified access only) ------------
-    install_namespaces(typer, &mut env);
-
-    env
+    // -- the expected §5 signature tables (not installed here) -------------
+    let sigs = namespace_signatures(typer, &env);
+    (env, sigs)
 }
 
 impl Env {
@@ -703,10 +778,15 @@ fn member(ns: &mut HashMap<String, ValueInfo>, name: &str, ty: UType) {
     );
 }
 
-/// Install the namespace tables into `env`. Signatures are transcribed from
-/// brief §5/§3.4 exactly. Arrows are right-associative throughout:
-/// `a -> b -> c` = `a -> (b -> c)`.
-fn install_namespaces(typer: &mut Typer, env: &mut Env) {
+/// The expected namespace signature tables (brief §5/§3.4 — transcribed
+/// exactly; arrows are right-associative throughout: `a -> b -> c` =
+/// `a -> (b -> c)`). Two consumers: [`build_prelude`] installs them as the
+/// standalone builtin-resolution path, and the M5 combined path verifies
+/// the compiled stdlib against them ([`crate::stdlib::verify_signatures`]).
+/// The ADT identities come from `env`'s prelude type table, so expected
+/// and loaded schemes share the same `Arc<AdtDef>`s.
+pub fn namespace_signatures(typer: &mut Typer, env: &Env) -> HashMap<String, HashMap<String, ValueInfo>> {
+    let mut tables: HashMap<String, HashMap<String, ValueInfo>> = HashMap::new();
     let list = env.get_type_ctor("list").unwrap().def.clone();
     let option = env.get_type_ctor("option").unwrap().def.clone();
     let result = env.get_type_ctor("result").unwrap().def.clone();
@@ -770,7 +850,7 @@ fn install_namespaces(typer: &mut Typer, env: &mut Env) {
         member(&mut ns, "exists", UType::fun(UType::fun(UType::Var(a), pt!(Prim::Bool)), UType::fun(lst(&list, UType::Var(a)), pt!(Prim::Bool))));
         let a = tv(typer);
         member(&mut ns, "for_all", UType::fun(UType::fun(UType::Var(a), pt!(Prim::Bool)), UType::fun(lst(&list, UType::Var(a)), pt!(Prim::Bool))));
-        env.insert_namespace("List".to_string(), ns);
+        tables.insert("List".to_string(), ns);
     }
 
     // -- Option ---------------------------------------------------------------
@@ -788,7 +868,7 @@ fn install_namespaces(typer: &mut Typer, env: &mut Env) {
         member(&mut ns, "is_none", UType::fun(lst(&option, UType::Var(a)), pt!(Prim::Bool)));
         let a = tv(typer);
         member(&mut ns, "default", UType::fun(UType::Var(a), UType::fun(lst(&option, UType::Var(a)), UType::Var(a))));
-        env.insert_namespace("Option".to_string(), ns);
+        tables.insert("Option".to_string(), ns);
     }
 
     // -- Result ---------------------------------------------------------------
@@ -842,7 +922,7 @@ fn install_namespaces(typer: &mut Typer, env: &mut Env) {
         let a = tv(typer);
         let e = tv(typer);
         member(&mut ns, "is_error", UType::fun(UType::adt(result.clone(), vec![UType::Var(a), UType::Var(e)]), pt!(Prim::Bool)));
-        env.insert_namespace("Result".to_string(), ns);
+        tables.insert("Result".to_string(), ns);
     }
 
     // -- String ----------------------------------------------------------------
@@ -855,7 +935,7 @@ fn install_namespaces(typer: &mut Typer, env: &mut Env) {
         member(&mut ns, "equal", UType::fun(pt!(Prim::String), UType::fun(pt!(Prim::String), pt!(Prim::Bool))));
         member(&mut ns, "to_bytes", UType::fun(pt!(Prim::String), pt!(Prim::Bytes)));
         member(&mut ns, "of_bytes", UType::fun(pt!(Prim::Bytes), pt!(Prim::String)));
-        env.insert_namespace("String".to_string(), ns);
+        tables.insert("String".to_string(), ns);
     }
 
     // -- Bytes ------------------------------------------------------------------
@@ -867,7 +947,7 @@ fn install_namespaces(typer: &mut Typer, env: &mut Env) {
         member(&mut ns, "set", UType::fun(pt!(Prim::Bytes), UType::fun(pt!(Prim::U16), UType::fun(pt!(Prim::U8), pt!(Prim::Bool)))));
         member(&mut ns, "copy", UType::fun(pt!(Prim::Bytes), pt!(Prim::Bytes)));
         member(&mut ns, "fill", UType::fun(pt!(Prim::Bytes), UType::fun(pt!(Prim::U8), pt!(Prim::Unit))));
-        env.insert_namespace("Bytes".to_string(), ns);
+        tables.insert("Bytes".to_string(), ns);
     }
 
     // -- Char -------------------------------------------------------------------
@@ -878,7 +958,7 @@ fn install_namespaces(typer: &mut Typer, env: &mut Env) {
         for name in ["is_digit", "is_alpha", "is_alnum", "is_space", "is_upper", "is_lower"] {
             member(&mut ns, name, UType::fun(pt!(Prim::Char), pt!(Prim::Bool)));
         }
-        env.insert_namespace("Char".to_string(), ns);
+        tables.insert("Char".to_string(), ns);
     }
 
     // -- Print --------------------------------------------------------------------
@@ -897,7 +977,7 @@ fn install_namespaces(typer: &mut Typer, env: &mut Env) {
             member(&mut ns, name, UType::fun(p, pt!(Prim::Unit)));
         }
         member(&mut ns, "newline", UType::fun(pt!(Prim::Unit), pt!(Prim::Unit)));
-        env.insert_namespace("Print".to_string(), ns);
+        tables.insert("Print".to_string(), ns);
     }
 
     // -- Debug --------------------------------------------------------------------
@@ -905,7 +985,7 @@ fn install_namespaces(typer: &mut Typer, env: &mut Env) {
         let mut ns: HashMap<String, ValueInfo> = HashMap::new();
         member(&mut ns, "char", UType::fun(pt!(Prim::Char), pt!(Prim::Unit)));
         member(&mut ns, "string", UType::fun(pt!(Prim::String), pt!(Prim::Unit)));
-        env.insert_namespace("Debug".to_string(), ns);
+        tables.insert("Debug".to_string(), ns);
     }
 
     // -- File ----------------------------------------------------------------------
@@ -915,7 +995,7 @@ fn install_namespaces(typer: &mut Typer, env: &mut Env) {
         member(&mut ns, "close", UType::fun(pt!(Prim::File), pt!(Prim::Unit)));
         member(&mut ns, "read", UType::fun(pt!(Prim::File), UType::fun(pt!(Prim::U16), UType::adt(result.clone(), vec![pt!(Prim::Bytes), UType::adt(sys_error.clone(), vec![])]))));
         member(&mut ns, "read_all", UType::fun(pt!(Prim::String), UType::adt(result.clone(), vec![pt!(Prim::Bytes), UType::adt(sys_error.clone(), vec![])])));
-        env.insert_namespace("File".to_string(), ns);
+        tables.insert("File".to_string(), ns);
     }
 
     // -- Dir -------------------------------------------------------------------------
@@ -928,7 +1008,7 @@ fn install_namespaces(typer: &mut Typer, env: &mut Env) {
             "list",
             UType::fun(pt!(Prim::String), UType::adt(result, vec![entries, UType::adt(sys_error, vec![])])),
         );
-        env.insert_namespace("Dir".to_string(), ns);
+        tables.insert("Dir".to_string(), ns);
     }
 
     // -- Sys ----------------------------------------------------------------------------
@@ -940,7 +1020,7 @@ fn install_namespaces(typer: &mut Typer, env: &mut Env) {
         member(&mut ns, "print_error", UType::fun(pt!(Prim::U8), pt!(Prim::Unit)));
         member(&mut ns, "kernel_version", UType::fun(pt!(Prim::Unit), UType::tuple(vec![pt!(Prim::U8), pt!(Prim::U8), pt!(Prim::U8)])));
         member(&mut ns, "exit", UType::fun(pt!(Prim::Unit), pt!(Prim::Unit)));
-        env.insert_namespace("Sys".to_string(), ns);
+        tables.insert("Sys".to_string(), ns);
     }
 
     // -- raw (lowercase; brief §3.4) ----------------------------------------------------
@@ -950,8 +1030,9 @@ fn install_namespaces(typer: &mut Typer, env: &mut Env) {
         member(&mut ns, "poke8", UType::fun(pt!(Prim::U16), UType::fun(pt!(Prim::U8), pt!(Prim::Unit))));
         member(&mut ns, "addr_of", UType::fun(pt!(Prim::Bytes), pt!(Prim::U16)));
         member(&mut ns, "syscall", UType::fun(pt!(Prim::U8), UType::fun(pt!(Prim::U16), UType::fun(pt!(Prim::U16), UType::fun(pt!(Prim::U16), pt!(Prim::U16))))));
-        env.insert_namespace("raw".to_string(), ns);
+        tables.insert("raw".to_string(), ns);
     }
+    tables
 }
 
 // ---------------------------------------------------------------------------

@@ -176,6 +176,11 @@ impl<'p> Emitter<'p> {
         // epilogue.
         let l_epi = self.fresh();
         self.jump(Jump::Jcc("eq".into(), l_epi.clone()));
+        // TST wrote its flags into F — the high half of FT — so FT is no
+        // longer rc. Reload before the decrement (M5 review M-1: an rc of
+        // 256+ decremented on (flags<<8)|rc_lo and stored the low byte back,
+        // silently collapsing the count). DE still holds ptr.
+        self.il(4, "\tld\tft,(de)"); // reload rc
         self.il(2, "\tsub\tft,1");
         self.il(1, "\ttst\tft");
         let l_store = self.fresh();
@@ -207,6 +212,11 @@ impl<'p> Emitter<'p> {
         self.label(l_nodrain);
         self.jump(Jump::J(l_epi.clone()));
         self.label(l_store);
+        // The second TST wrote F again: reload rc and recompute the
+        // decremented value — never store a flags-clobbered FT (M5 review
+        // M-1). DE still holds ptr (only the taken branch reaches here).
+        self.il(4, "\tld\tft,(de)");
+        self.il(2, "\tsub\tft,1");
         self.il(4, "\tld\t(de),ft"); // [ptr] = decremented rc
         self.label(l_epi);
         self.end_routine();
@@ -367,6 +377,11 @@ impl<'p> Emitter<'p> {
         self.jump(Jump::Jcc("eq".into(), l_case0.clone()));
         // rc_t == 1: exclusive — free this cell, continue with the tail.
         self.il(4, "\tld\tbc,$0001");
+        // TST wrote its flags into F — FT is no longer rc_t. Reload before
+        // the comparison (M5 review M-1: a tail with rc >= 256 could compare
+        // as 1 — a shared tail freed as if exclusive). DE still holds the
+        // tail pointer (tst/j/ld-bc never write it).
+        self.il(4, "\tld\tft,(de)");
         self.il(1, "\tcmp\tft,bc");
         let l_case2 = self.fresh();
         self.jump(Jump::Jcc("ne".into(), l_case2.clone()));
@@ -837,12 +852,19 @@ impl<'p> Emitter<'p> {
     /// Read a block field (payload-relative `offset`, type `ty`) of the block
     /// in slot `s` into a VRef.
     ///
-    /// Word/Double results are PARKED into fresh scratch slots: the equality
-    /// routines read both sides before comparing (`av` then `bv`), and two
+    /// Byte AND word results are PARKED into fresh scratch slots: every
+    /// caller reads both sides before comparing (`av` then `bv`), and two
     /// consecutive register-class reads would clobber the first value (K5
-    /// audit: live-register clobber at the sibling-read site). Byte results
-    /// stay in T only where the caller copies T out immediately (the tag
-    /// tests do — they are single-read sites).
+    /// audit: live-register clobber at the sibling-read site). The byte
+    /// park must zero F first — after `ld t,(ft)`, FT still holds the field
+    /// ADDRESS, and `store_ft_slot` parks the whole FT word; parking it
+    /// unfixed staged the address instead of the value (M5 escalation:
+    /// list/ADT equality compared `(addr)&0xff` against itself and called
+    /// every same-shape pair equal — `[1;2;3] = [1;2;4]` came out TRUE).
+    /// The parked word is `00:value`; the byte readers (`ld t,e` off the
+    /// slot) read the value back. `ld f,$00` writes the F byte as data and
+    /// so touches the flag bits — no flag dependency is live between here
+    /// and the comparison's own CMP.
     fn read_field_vref(&mut self, s: u16, offset: u16, ty: &CoreType) -> Result<VRef, EmitError> {
         let addr = offset as u32 + 4;
         if addr > u16::MAX as u32 {
@@ -856,7 +878,10 @@ impl<'p> Emitter<'p> {
             ValueClass::Unit => Ok(VRef::None),
             ValueClass::Byte => {
                 self.il(1, "\tld\tt,(ft)");
-                Ok(VRef::T)
+                self.il(1, "\tld\tf,$00");
+                let d = self.alloc_scratch(1)?;
+                self.store_ft_slot(d);
+                Ok(VRef::Slot(d))
             }
             ValueClass::Word => {
                 self.load_word_ft(); // K5

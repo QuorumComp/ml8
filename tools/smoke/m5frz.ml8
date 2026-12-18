@@ -1,0 +1,14 @@
+(* m5frz.ml8 — M5 review minor m-2 ruling pin: `read f 0` short-circuits
+   to Ok (empty bytes) WITHOUT a syscall and WITHOUT inspecting handle
+   state — a CLOSED handle still returns Ok empty (the n = 0 branch sits
+   ahead of the closed-handle check; Director ruling, recorded in brief
+   §5 and the M5 plan record). Expected: 0 (an implementation that
+   checked the handle first would print E). *)
+let main = fun () ->
+    match File.open "ascii" with
+    | Ok f ->
+        let _c = File.close f in
+        match File.read f 0 with
+        | Ok b -> Print.u16 (Bytes.length b)
+        | Error e -> Print.string "E"
+    | Error e -> Print.string "OPENERR"

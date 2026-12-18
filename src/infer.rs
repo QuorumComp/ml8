@@ -106,10 +106,11 @@ use crate::ast::{
     Arm, BinOp, Decl, Expr, IfExpr, LetBinding, Pattern as APat, Type as AType, TypeDecl, UnaryOp,
 };
 use crate::exhaust::{self, NP};
-use crate::span::Span;
+use crate::span::{Lines, Span};
+use crate::stdlib::{self, StdlibFile};
 use crate::types::{
-    build_prelude, instantiate, instantiate_fields, AdtDef, ConstraintKind, CtorInfo, Env, Prim,
-    RefKind, Scheme, UType, ValueInfo, VarKind, NAMESPACES,
+    build_prelude, build_prelude_combined, instantiate, instantiate_fields, AdtDef, ConstraintKind,
+    CtorInfo, Env, Prim, RefKind, Scheme, UType, ValueInfo, VarKind, NAMESPACES,
 };
 use crate::unify::{ConstraintState, IntObligation, TypeError, Typer};
 
@@ -471,6 +472,19 @@ pub struct Infer {
     top_values: Vec<TopValue>,
     residuals: Vec<ResidualConstraint>,
     next_slot: u32,
+    /// M5: the stdlib file currently loading (None = user-code phase). While
+    /// set, top-level declarations register under their internal
+    /// `{ns}_{name}` global name, their bare names go into the env's
+    /// file-local layer, and exported members land in the namespace table.
+    stdlib_ctx: Option<StdlibCtx>,
+}
+
+/// M5: per-file stdlib loading state (diagnostics locate inside the
+/// embedded source).
+struct StdlibCtx {
+    ns: &'static str,
+    source: &'static str,
+    lines: Lines,
 }
 
 /// Stack size for the typechecker worker thread (F1): the M2 passes recurse
@@ -511,6 +525,7 @@ fn typecheck_program_inner(program: &[Decl]) -> Result<TypedProgram, TypeError> 
         top_values: vec![],
         residuals: vec![],
         next_slot: 0,
+        stdlib_ctx: None,
     };
     let mut decls = Vec::with_capacity(program.len());
     for (idx, decl) in program.iter().enumerate() {
@@ -536,10 +551,193 @@ fn typecheck_program_inner(program: &[Decl]) -> Result<TypedProgram, TypeError> 
     })
 }
 
+// ---------------------------------------------------------------------------
+// M5: the combined stdlib + user path
+// ---------------------------------------------------------------------------
+
+/// Typecheck the embedded stdlib plus `user_program` as ONE program
+/// (M5 — DESIGN-BRIEF §3.7: the stdlib is written in ml8 and compiled by
+/// the same compiler). The stdlib files load first in dependency order
+/// ([`crate::stdlib::STDLIB_FILES`]); their top-level bindings become the
+/// namespace members (qualified access resolves to the real definitions,
+/// so monomorphization shares/specializes instances exactly like user
+/// code). The `__ml8_*` primitive intrinsics are visible ONLY during the
+/// stdlib load — user references are name-resolution errors. After the
+/// load the member sets and schemes are verified against the expected §5
+/// signature tables (a mismatch is a compile-time error).
+///
+/// `require_main` enforces the `main : unit -> unit` entry point (the CLI
+/// and [`crate::emit::compile_source`] path); the stdlib-only check
+/// (tests) passes `false`. Runs on the same scoped large-stack worker as
+/// [`typecheck_program`].
+pub fn typecheck_combined(user_program: &[Decl], require_main: bool) -> Result<TypedProgram, TypeError> {
+    let owned: Vec<Decl> = user_program.to_vec();
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .stack_size(TYPECHECK_STACK_SIZE)
+            .spawn_scoped(s, move || typecheck_combined_inner(&owned, require_main))
+            .expect("spawn ml8 typechecker thread")
+            .join()
+            .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+    })
+}
+
+fn typecheck_combined_inner(user_program: &[Decl], require_main: bool) -> Result<TypedProgram, TypeError> {
+    let mut typer = Typer::new();
+    // The combined prelude: `raw` installs as a builtin (runtime-owned);
+    // the expected §5 tables ride along for the verification step.
+    let (env, expected) = build_prelude_combined(&mut typer);
+    let mut inf = Infer {
+        typer,
+        env,
+        warnings: vec![],
+        top_values: vec![],
+        residuals: vec![],
+        next_slot: 0,
+        stdlib_ctx: None,
+    };
+    // -- the `__ml8_*` intrinsic layer (stdlib-load only) -------------------
+    let mut intrinsics: HashMap<String, ValueInfo> = HashMap::new();
+    for name in stdlib::PRIMITIVE_NAMES {
+        let sig = stdlib::primitive_sig(name).expect("PRIMITIVE_NAMES and primitive_sig agree");
+        intrinsics.insert(
+            name.to_string(),
+            ValueInfo { scheme: Scheme::mono(sig), kind: RefKind::Builtin, span: Span::default(), slot: 0 },
+        );
+        // Reserved against top-level redefinition in user code.
+        inf.env.reserve(name);
+    }
+    inf.env.set_intrinsics(intrinsics);
+
+    // -- the stdlib files, in load order -------------------------------------
+    let mut decls: Vec<TypedDecl> = Vec::new();
+    for file in stdlib::STDLIB_FILES {
+        inf.load_stdlib_file(file, decls.len(), &mut decls)?;
+    }
+
+    // -- §5 signature verification (member sets + schemes) -------------------
+    let loaded = inf.env.namespaces_view().clone();
+    let problems = stdlib::verify_signatures(&loaded, &expected, &|ty| inf.typer.render(ty));
+    if !problems.is_empty() {
+        return Err(TypeError::new(
+            Span::default(),
+            format!(
+                "stdlib signature verification failed ({} problem(s)):\n  {}",
+                problems.len(),
+                problems.join("\n  ")
+            ),
+        ));
+    }
+
+    // -- the loading layers close: user code never sees them -----------------
+    inf.env.set_module_names(HashMap::new());
+    inf.env.set_intrinsics(HashMap::new());
+
+    // -- the user program (the normal path) -----------------------------------
+    // Declaration indices are positions in the COMBINED vector: the stdlib
+    // declarations occupy 0..user_base, the user's follow it (residual
+    // constraints and warnings index into this vector).
+    let user_base = decls.len();
+    for (i, decl) in user_program.iter().enumerate() {
+        let td = inf.check_decl(user_base + i, decl)?;
+        inf.finalize_decl(Some(user_base + i))?;
+        decls.push(td);
+    }
+    if require_main {
+        inf.check_main()?;
+    }
+    inf.finalize_decl(None)?;
+    inf.resolve_typed(&mut decls);
+    let typer = std::mem::replace(&mut inf.typer, Typer::new());
+    Ok(TypedProgram {
+        decls,
+        top_values: std::mem::take(&mut inf.top_values),
+        warnings: std::mem::take(&mut inf.warnings),
+        residual_constraints: std::mem::take(&mut inf.residuals),
+        typer,
+    })
+}
+
 impl Infer {
     // -- declarations ----------------------------------------------------------
 
-    fn check_decl(&mut self, idx: usize, decl: &Decl) -> Result<TypedDecl, TypeError> {
+    /// M5: load one stdlib file — parse the embedded source, check its
+    /// declarations with the stdlib context on (internal-name globals,
+    /// file-local bare names, namespace-member registration), append the
+    /// typed declarations to `out`. Declaration indices continue from
+    /// `idx_base` (the combined vector positions). Diagnostics are retagged
+    /// with the file's own line:col (the spans point into embedded text the
+    /// CLI has no source for).
+    fn load_stdlib_file(
+        &mut self,
+        file: &StdlibFile,
+        idx_base: usize,
+        out: &mut Vec<TypedDecl>,
+    ) -> Result<(), TypeError> {
+        let source = file.source;
+        let lines = Lines::new(source);
+        let prog = crate::parse_program(source).map_err(|e| {
+            TypeError::new(
+                Span::default(),
+                format!("[stdlib {}.ml8] internal frontend error: {e:?}", file.ns),
+            )
+        })?;
+        // Stdlib files are value-declaration modules: no types, no externs,
+        // no mutable globals (the §5 surface is functions only).
+        for d in &prog {
+            match d {
+                Decl::Let(b) if b.mutable => {
+                    return Err(self.retag_stdlib_error(&TypeError::new(
+                        b.name_span,
+                        "`let mutable` is not allowed in a stdlib file",
+                    )));
+                }
+                Decl::Type { .. } => {
+                    return Err(self.retag_stdlib_error(&TypeError::new(
+                        d.span(),
+                        "type declarations are not allowed in a stdlib file",
+                    )));
+                }
+                Decl::Extern { .. } => {
+                    return Err(self.retag_stdlib_error(&TypeError::new(
+                        d.span(),
+                        "extern declarations are not allowed in a stdlib file",
+                    )));
+                }
+                _ => {}
+            }
+        }
+        // A fresh file-local layer per file (bare names never cross files).
+        self.env.set_module_names(HashMap::new());
+        self.stdlib_ctx = Some(StdlibCtx { ns: file.ns, source, lines });
+        let mut count = 0usize;
+        for d in &prog {
+            let idx = idx_base + count;
+            let td = self
+                .check_decl(idx, d)
+                .map_err(|e| self.retag_stdlib_error(&e))?;
+            self.finalize_decl(Some(idx)).map_err(|e| self.retag_stdlib_error(&e))?;
+            out.push(td);
+            count += 1;
+        }
+        self.stdlib_ctx = None;
+        Ok(())
+    }
+
+    /// Rewrite a stdlib-phase diagnostic: the true position (located inside
+    /// the embedded file) moves into the message; the span resets so no
+    /// caller mis-locates it against user source.
+    fn retag_stdlib_error(&self, e: &TypeError) -> TypeError {
+        let ctx = match &self.stdlib_ctx {
+            Some(c) => c,
+            None => return e.clone(),
+        };
+        let (line, col) = ctx.lines.locate_in(ctx.source, e.span.start);
+        TypeError::new(
+            Span::default(),
+            format!("[stdlib {}.ml8 {}:{}]: {}", ctx.ns, line, col, e.msg),
+        )
+    }    fn check_decl(&mut self, idx: usize, decl: &Decl) -> Result<TypedDecl, TypeError> {
         match decl {
             Decl::Let(b) => {
                 if b.mutable {
@@ -570,7 +768,16 @@ impl Infer {
     }
 
     fn check_top_value_decl(&mut self, idx: usize, b: &LetBinding, kind: RefKind) -> Result<(u32, TypedBinding), TypeError> {
-        self.check_top_name_available(&b.name, b.name_span)?;
+        // M5: while a stdlib file loads, the binding's GLOBAL name is the
+        // internal `{ns}_{name}` (injective across files; user code cannot
+        // redefine it); the bare name goes into the file-local layer, and
+        // exported (non-`_`) names also become namespace members.
+        let internal = match &self.stdlib_ctx {
+            Some(ctx) => Some(stdlib::internal_name(ctx.ns, &b.name)),
+            None => None,
+        };
+        let glob_name = internal.clone().unwrap_or_else(|| b.name.clone());
+        self.check_top_name_available(&glob_name, b.name_span)?;
         // Parameters and RHS see a scope clone (parameter binders must not
         // leak into the top-level table). The scope is DROPPED before the
         // global registration so `Arc::make_mut` sees refcount 1 and the
@@ -580,18 +787,25 @@ impl Infer {
             self.infer_binding(b, &mut scope, kind)?
         };
         let id = self.top_values.len() as u32;
+        let top_name = internal.clone().unwrap_or_else(|| b.name.clone());
         self.top_values.push(TopValue {
-            name: b.name.clone(),
+            name: top_name,
             kind,
             id,
             decl_idx: idx,
             scheme: tb.scheme.clone(),
             span: b.span,
         });
-        self.env.insert_global(
-            b.name.clone(),
-            ValueInfo { scheme: tb.scheme.clone(), kind, span: b.span, slot: id },
-        );
+        let vi = ValueInfo { scheme: tb.scheme.clone(), kind, span: b.span, slot: id };
+        self.env.insert_global(glob_name, vi.clone());
+        if let Some(ctx_ns) = self.stdlib_ctx.as_ref().map(|c| c.ns) {
+            // The bare name: file-local resolution layer …
+            self.env.insert_module_name(b.name.clone(), vi.clone());
+            // … and the namespace member table (helpers stay internal).
+            if !stdlib::is_internal_helper(&b.name) {
+                self.env.insert_ns_member(ctx_ns, b.name.clone(), vi);
+            }
+        }
         Ok((id, tb))
     }
 
@@ -666,7 +880,14 @@ impl Infer {
                     format!("`let rec` member `{}` is not a function — group members must be lambdas or parameter abbreviations", m.name),
                 ));
             }
-            self.check_top_name_available(&m.name, m.name_span)?;
+            // M5: the availability check runs against the internal global
+            // name while a stdlib file loads (the bare name stays
+            // file-local).
+            let avail = match &self.stdlib_ctx {
+                Some(ctx) => stdlib::internal_name(ctx.ns, &m.name),
+                None => m.name.clone(),
+            };
+            self.check_top_name_available(&avail, m.name_span)?;
         }
         let mut seen = HashSet::new();
         for m in members {
@@ -731,9 +952,15 @@ impl Infer {
             scope.insert_local(m.name.clone(), vi.clone());
             group_reg.push((m.name.clone(), vi));
             // Placeholder table entry (filled with the generalised scheme
-            // after the bodies are checked; the id stays stable).
+            // after the bodies are checked; the id stays stable). The NAME
+            // is the internal `{ns}_{name}` while a stdlib file loads — M3
+            // mangles instance labels from it.
+            let top_name = match &self.stdlib_ctx {
+                Some(ctx) => stdlib::internal_name(ctx.ns, &m.name),
+                None => m.name.clone(),
+            };
             self.top_values.push(TopValue {
-                name: m.name.clone(),
+                name: top_name,
                 kind: RefKind::TopValue,
                 id,
                 decl_idx: idx,
@@ -799,8 +1026,22 @@ impl Infer {
         // `Arc::make_mut` at refcount 1 (F2 — O(1) per declaration).
         drop(scope);
         drop(works);
+        // M5: while a stdlib file loads, each member registers under its
+        // internal `{ns}_{name}` global, its bare name into the file-local
+        // layer, and (exported names only) as a namespace member.
+        let std_ns = self.stdlib_ctx.as_ref().map(|c| c.ns);
         for (name, vi) in registrations {
-            self.env.insert_global(name, vi);
+            match std_ns {
+                None => self.env.insert_global(name, vi),
+                Some(ns) => {
+                    let internal = stdlib::internal_name(ns, &name);
+                    self.env.insert_global(internal, vi.clone());
+                    self.env.insert_module_name(name.clone(), vi.clone());
+                    if !stdlib::is_internal_helper(&name) {
+                        self.env.insert_ns_member(ns, name, vi);
+                    }
+                }
+            }
         }
         Ok(TypedDecl::LetRec { members: tbs, ids, span })
     }
@@ -1505,6 +1746,19 @@ impl Infer {
             if let Some(&fresh) = sub.get(&qv) {
                 self.typer.record_constraint(fresh, ck, span);
             }
+        }
+        // M5: a member of a COMPILED namespace resolves to its actual
+        // top-level binding (the stdlib definition carries the scheme) —
+        // mono instantiates it exactly like a user function reference, so
+        // instances are shared/specialized per concrete type. Only the
+        // runtime-owned namespaces (`raw`, and the standalone builtin path)
+        // keep the `Qualified`/`Callee::Namespace` builtin shape.
+        if info.kind == RefKind::TopValue {
+            let name = self.top_values[info.slot as usize].name.clone();
+            return Ok(self.mk(
+                TypedExpr::Var { target: RefTarget::Top { id: info.slot, name }, span },
+                ty,
+            ));
         }
         Ok(self.mk(
             TypedExpr::Qualified { ns: module.to_string(), member: item.to_string(), span },

@@ -1,0 +1,22 @@
+(* F-3 investigation probe — M5 acceptance record (IMPLEMENTATION-PLAN.md, M5
+   section; an "e1–e3 control" of the Reviewer's characterization). NOT part
+   of any harness — run manually via dbg_run.py (see README.md). *)
+(* e3: pure-ml8 + a 280-byte block held across the whole build/listing
+   (mimics Dir.list's db struct sitting in the allocation stream), plus a
+   mid-build syscall (kernel_version, harmless). Tail x2. *)
+let count r = match r with | Ok l -> List.length l | Error e -> 65535
+let rec build n acc =
+    if n = 0 then acc
+    else
+        let tmp = Bytes.create 5 in
+        let s = String.of_bytes tmp in
+        build (n - 1) ((s, (7 : u32), true) :: acc)
+let main = fun () ->
+    let db = Bytes.create 280 in
+    let v = raw.syscall 18 0 0 0 in
+    let r1 = Ok (List.rev (build 41 [])) in
+    let n1 = count r1 in
+    let r2 = Ok (List.rev (build 41 [])) in
+    let n2 = count r2 in
+    (Print.u16 n1; Print.char ' '; Print.u16 n2;
+     Print.u8 (raw.peek8 (raw.addr_of db)); Print.u8 (u16_to_u8 v))

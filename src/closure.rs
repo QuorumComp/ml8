@@ -781,10 +781,15 @@ impl Ctx {
             }
             Target::Builtin(bid) => {
                 let b = &self.prog.builtins[bid as usize];
-                let nm = match (b.ns.as_ref(), b.member.as_deref(), b.conv) {
-                    (Some(ns), Some(mem), _) => format!("{ns}.{mem}"),
-                    (None, None, Some((a, c))) => format!("{} to {}", a.name(), c.name()),
-                    _ => "?".to_string(),
+                let nm = if b.primitive {
+                    // M5 internal primitive: the label IS the name.
+                    b.label.clone()
+                } else {
+                    match (b.ns.as_ref(), b.member.as_deref(), b.conv) {
+                        (Some(ns), Some(mem), _) => format!("{ns}.{mem}"),
+                        (None, None, Some((a, c))) => format!("{} to {}", a.name(), c.name()),
+                        _ => "?".to_string(),
+                    }
                 };
                 (format!("{nm}@stage{p}"), format!("ml8_wrap_b{bid}_{p}"))
             }

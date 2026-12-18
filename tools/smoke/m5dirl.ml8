@@ -1,0 +1,25 @@
+(* m5dirl.ml8 — M5 review C-3 probe: repeated Dir.list. Every listing
+   must return the IDENTICAL count — the KCloseDirectory fix (every
+   open-success path now closes the scan object; fat32's dirOpen
+   allocates an index sector per open, which leaked before) must not
+   disturb subsequent opens.
+
+   Consumer shape: the NON-tail `let n = List.length l in n`. The
+   tail-shaped consumer (`Ok l -> List.length l`) trips a PRE-EXISTING
+   heap-corruption defect (defect-B family, root cause still open —
+   the pre-fix m5dirl crashed with the same shape): after a
+   tail-consumed Dir.list result, the next scan's per-entry allocations
+   can overlap the dir struct. Verified separately: manual open+scan
+   without mid-scan client allocation is clean after the same prefix,
+   and the non-tail consumer passes 3x. See the M5 record for the
+   evidence matrix; reported to the Director as a residual finding. *)
+let count (r : result (list (string * u32 * bool)) sys_error) =
+    match r with
+    | Ok l -> let n = List.length l in n
+    | Error e -> 65535
+let main = fun () ->
+    (Print.u16 (count (Dir.list "./"));
+     Print.char ' ';
+     Print.u16 (count (Dir.list "./"));
+     Print.char ' ';
+     Print.u16 (count (Dir.list "./")))

@@ -1,0 +1,118 @@
+(* File.ml8 — file access (DESIGN-BRIEF §5). Kernel contracts, verified
+   against hc800/firmware/kernel/filesystems.asm + fat32.asm and
+   stdlib/syscall.i:
+
+   - KOpenFile (14): ft = Pascal path ([len : u8][bytes], len ≤ 255),
+     bc = the 28-byte file struct (≥ $4000; the kernel zeroes it first,
+     then fills volume/Length/Offset/Error/Flags). Out: t = error code,
+     f eq on success (ERROR_SUCCESS = 2).
+   - KReadFile (16): ft = bytes to read, bc = struct, de = destination
+     (≥ $4000). The kernel clamps the count to min(n, remaining) and
+     updates file_Offset; a zero adjusted count reports
+     ERROR_NOT_AVAILABLE (3) — which is why `read f 0` short-circuits
+     here without a syscall, and why a zero remaining is NotAvailable.
+   - KCloseFile (15): ft = struct.
+
+   Struct layout (syscall.i RSRESET block, assembler-verified — 28
+   bytes): System w@0 (volume pointer), Length d@2, Offset d@6 (both
+   little-endian 32-bit), Error b@10, Flags b@11, PRIVATE b@12..27.
+
+   Closed-handle convention (ml8-side): close marks Flags := $FF — the
+   kernel never reads file_Flags — and read refuses a marked handle
+   with NotAvailable instead of issuing a syscall into state the kernel
+   already released (fat32 fileClose frees the sector chain but leaves
+   the struct's volume pointer standing). Exception — M5 review m-2
+   (Director ruling): `read f 0` short-circuits to Ok (empty bytes)
+   WITHOUT a syscall and WITHOUT inspecting handle state: the n = 0
+   branch sits ahead of the Flags check, so a CLOSED handle still
+   returns Ok empty.
+
+   Error mapping (§5): 0 → Protocol, 1 → Timeout, 3 → NotAvailable,
+   4 → Format, others → Other n. TooLarge is the stdlib-level path/size
+   error (path > 255; n > 65,533; read_all > 65,533). *)
+
+let _map_code (c : u8) =
+    match c with
+    | 0 -> Protocol
+    | 1 -> Timeout
+    | 3 -> NotAvailable
+    | 4 -> Format
+    | _ -> Other c
+
+(* The little-endian 32-bit field at base+off (byte-per-step reads via
+   raw.peek8 — §3.4; peek8 yields u8, widened to u32). *)
+let _read32 (base : u16) (off : u16) =
+    let b0 = u8_to_u32 (raw.peek8 (base + off)) in
+    let b1 = u8_to_u32 (raw.peek8 (base + off + 1)) in
+    let b2 = u8_to_u32 (raw.peek8 (base + off + 2)) in
+    let b3 = u8_to_u32 (raw.peek8 (base + off + 3)) in
+    b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
+
+let rec _copy_path (s : string) (base : u16) (i : u16) (n : u16) =
+    if i < n then
+        (raw.poke8 (base + i) (__ml8_string_get_byte s i); _copy_path s base (i + 1) n)
+    else
+        ()
+
+(* The Pascal path buffer lives in a heap bytes block (BSS_S ⇒ ≥ $4000,
+   the kernel-invisible-below-$4000 rule); its data area is
+   [len : u8][bytes] — exactly the kernel's path format. *)
+let open (path : string) =
+    let n = String.length path in
+    if n > 255 then
+        Error TooLarge
+    else
+        let f = __ml8_file_alloc () in
+        let ptr = __ml8_file_ptr f in
+        let pb = Bytes.create (n + 1) in
+        let paddr = raw.addr_of pb in
+        let _len = raw.poke8 paddr (u16_to_u8 n) in
+        let _cp = _copy_path path (paddr + 1) 0 n in
+        let r = raw.syscall 14 paddr ptr 0 in
+        if (r land 255) = 2 then
+            Ok f
+        else
+            Error (_map_code (u16_to_u8 (r land 255)))
+
+let close (f : file) =
+    let ptr = __ml8_file_ptr f in
+    let _r = raw.syscall 15 ptr 0 0 in
+    raw.poke8 (ptr + 11) 255
+
+let read (f : file) (n : u16) =
+    let ptr = __ml8_file_ptr f in
+    if n = 0 then
+        Ok (Bytes.create 0)
+    elif n > 65533 then
+        Error TooLarge
+    elif raw.peek8 (ptr + 11) = 255 then
+        Error NotAvailable
+    else
+        let len32 = _read32 ptr 2 in
+        let off32 = _read32 ptr 6 in
+        if len32 <= off32 then
+            Error NotAvailable
+        else
+            let rem32 = len32 - off32 in
+            let n32 = u16_to_u32 n in
+            let want32 = if n32 < rem32 then n32 else rem32 in
+            let want = u32_to_u16 want32 in
+            let b = Bytes.create want in
+            let r = raw.syscall 16 want ptr (raw.addr_of b) in
+            if (r land 255) = 2 then
+                Ok b
+            else
+                Error (_map_code (u16_to_u8 (r land 255)))
+
+let read_all (path : string) =
+    match open path with
+    | Error e -> Error e
+    | Ok f ->
+        let ptr = __ml8_file_ptr f in
+        let len32 = _read32 ptr 2 in
+        if len32 > 65533 then
+            (close f; Error TooLarge)
+        else
+            let r = read f (u32_to_u16 len32) in
+            let _c = close f in
+            r

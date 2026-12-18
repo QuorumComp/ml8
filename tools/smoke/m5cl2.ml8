@@ -1,0 +1,21 @@
+(* m5cl2.ml8 — M5 review C-1 probe (the escalated-defect-B shape):
+   three DISTINCT closure codes released through the drain dispatch
+   chain over one shared let-bound list, with sentinels read after
+   every call. Before the per-entry code-reload fix the drain compared
+   a CMP-clobbered FT: any record whose code was not the FIRST entry of
+   the chain fell through without running its destructor — the pushed
+   arg cell leaked and the DE ring drifted, so the second check and the
+   later reads of l came back wrong ("victims MOVE with program shape").
+   Expected after the fix: EF4:10 — exists(=2) true, for_all(>0) true,
+   length 4, fold sum 10. *)
+let main = fun () ->
+    let l = [1; 2; 3; 4] in
+    let e = List.exists (fun x -> x = 2) l in
+    let f = List.for_all (fun x -> x > 0) l in
+    let n = List.length l in
+    let s = List.fold_left (fun a b -> a + b) 0 l in
+    (Print.string (if e then "E" else "e");
+     Print.string (if f then "F" else "f");
+     Print.u16 n;
+     Print.char ':';
+     Print.i8 s)

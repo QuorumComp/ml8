@@ -1,0 +1,13 @@
+let main = fun () ->
+    (Print.i8 (-128);
+     Print.char '-';
+     Print.i16 (-32768);
+     Print.char '-';
+     Print.i32 (-2147483648);
+     Print.char '-';
+     Print.u8 255;
+     Print.char '-';
+     Print.u16 65535;
+     Print.char '-';
+     Print.u32 4294967295;
+     Print.newline ())

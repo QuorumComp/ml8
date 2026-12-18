@@ -1,0 +1,40 @@
+(* String.ml8 — immutable byte sequences (DESIGN-BRIEF §5). compare is
+   unsigned-byte lexicographic over the §3.1 ordered domain on string
+   (−1/0/1); equal is content equality. to_bytes/of_bytes are copies
+   (§5); concat goes through the __ml8_string_concat primitive so the
+   representable-ceiling check (total ≤ 65,533, else the OOM trap) lives
+   in one place — an ml8-side guard could not trap. *)
+
+let length (s : string) = __ml8_string_length s
+
+let get (s : string) (i : u16) =
+    if i < length s then
+        Some (u8_to_char (__ml8_string_get_byte s i))
+    else
+        None
+
+let concat (a : string) (b : string) = __ml8_string_concat a b
+
+let compare (a : string) (b : string) =
+    if a < b then
+        -1
+    elif a > b then
+        1
+    else
+        0
+
+let equal (a : string) (b : string) = a = b
+
+let rec _s2b (s : string) (b : bytes) (i : u16) (n : u16) =
+    if i < n then
+        (raw.poke8 (raw.addr_of b + i) (__ml8_string_get_byte s i); _s2b s b (i + 1) n)
+    else
+        ()
+
+let to_bytes (s : string) =
+    let n = length s in
+    let b = Bytes.create n in
+    let _done = _s2b s b 0 n in
+    b
+
+let of_bytes (b : bytes) = __ml8_string_from_bytes b

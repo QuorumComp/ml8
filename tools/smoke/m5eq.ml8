@@ -1,0 +1,37 @@
+(* k4.ml8 — M5 debug probe 4: structural equality content battery.
+   Uppercase = the comparison behaved CORRECTLY, lowercase = wrong. *)
+
+let bytes_zero_set () =
+    let x = Bytes.create 2 in
+    let y = Bytes.create 2 in
+    let _s = Bytes.set y 0 65 in
+    x = y
+
+let main = fun () ->
+    (* a: same-content lists must be equal *)
+    let a = ([1; 2; 3] : list i8) = [1; 2; 3] in
+    (* b: different-content, same-length lists must NOT be equal *)
+    let b = not (([1; 2; 3] : list i8) = [1; 2; 4]) in
+    (* c: different-length lists must NOT be equal *)
+    let c = not (([1; 2; 3] : list i8) = [1; 2; 3; 9]) in
+    (* d: differing last element must NOT be equal *)
+    let d = not (([1; 2; 3] : list i8) = [1; 2; 9]) in
+    (* e: strings with different content must NOT be equal *)
+    let e = not ("abc" = "abd") in
+    (* f: same-content strings must be equal (runtime-built) *)
+    let f = String.concat "ab" "cd" = "abcd" in
+    (* g: options with different payloads must NOT be equal *)
+    let g = not ((Some 1 : option i8) = Some 2) in
+    (* h: results with different payloads must NOT be equal *)
+    let h = not ((Ok 1 : result i8 u8) = Ok 2) in
+    (* i: zero bytes vs set bytes must NOT be equal *)
+    let i = not (bytes_zero_set ()) in
+    (Print.char (if a then 'A' else 'a');
+     Print.char (if b then 'B' else 'b');
+     Print.char (if c then 'C' else 'c');
+     Print.char (if d then 'D' else 'd');
+     Print.char (if e then 'E' else 'e');
+     Print.char (if f then 'F' else 'f');
+     Print.char (if g then 'G' else 'g');
+     Print.char (if h then 'H' else 'h');
+     Print.char (if i then 'I' else 'i'))

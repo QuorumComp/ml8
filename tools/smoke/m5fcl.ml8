@@ -1,0 +1,9 @@
+let main = fun () ->
+    match File.open "ascii" with
+    | Ok f ->
+        let _c = File.close f in
+        match File.read f 1 with
+        | Ok b -> Print.string "OK?"
+        | Error NotAvailable -> Print.string "NA"
+        | Error e -> Print.string "OTHER"
+    | Error e -> Print.string "ERR"

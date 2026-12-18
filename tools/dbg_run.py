@@ -43,6 +43,14 @@ def main():
     np = stem.upper() + ".NP"
     shutil.copy(td + "/" + stem + ".bin", td + "/" + np)
     subprocess.run(["mcopy", "-s", "-o", "-i", td + "/run.img", td + "/" + np, "::" + np], check=True, cwd=td, stdout=subprocess.DEVNULL)
+    # ML8_EXTRA_FILES="hostpath:IMAGENAME,..." — stage data files for File
+    # probes (8.3 names on the image root).
+    mcopy = shutil.which("mcopy") or "mcopy"
+    extra = os.environ.get("ML8_EXTRA_FILES", "")
+    for spec in filter(None, extra.split(",")):
+        host, iname = spec.split(":")
+        subprocess.run([mcopy, "-o", "-i", td + "/run.img", host, "::" + iname],
+                       check=True, cwd=td, stdout=subprocess.DEVNULL)
     # With -u the kernel makes the UART file host's rootdir the DEFAULT search
     # path (:uart/) when the host answers IDENTIFY — stage the NP there too so
     # the kernel finds it whichever path is active.
@@ -116,7 +124,12 @@ def main():
     break_at = os.environ.get("BREAK_AT", "")
     if break_at:
         print("=== break:", cmd({"cmd": "break", "addr": int(break_at, 0)}))
-    type(np + "\n")
+    # ML8_TYPE_PRE: typed between the program name and the newline (command
+    # arguments — the kernel tokenizes the whole line). ML8_TYPE_POST: typed
+    # after the newline (keys consumed while the NP runs, e.g. read_char).
+    pre = os.environ.get("ML8_TYPE_PRE", "")
+    post = os.environ.get("ML8_TYPE_POST", "")
+    type(np + ((" " + pre) if pre else "") + "\n" + post)
     done = False
     lines = []
     failed = False

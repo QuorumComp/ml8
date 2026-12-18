@@ -1758,18 +1758,24 @@ pub struct CoreStatic {
     pub data: CoreStaticData,
 }
 
-/// A builtin target: namespace member or flat conversion (M5 handoff — see
-/// the mangling table).
+/// A builtin target: namespace member, flat conversion, or M5 internal
+/// primitive (`__ml8_*` — reserved names available only to the stdlib
+/// compilation, lowered/emitted as hand-written runtime helpers; see
+/// [`crate::stdlib`] and the `emit/runtime.rs` primitive docs).
 #[derive(Clone, Debug)]
 pub struct CoreBuiltin {
     pub id: BuiltinId,
-    /// Mangled label (`ml8_ns_{Ns}_{member}` / `ml8_builtin_{name}`).
+    /// Mangled label (`ml8_ns_{Ns}_{member}` / `ml8_builtin_{name}` /
+    /// the primitive's own `__ml8_{name}`).
     pub label: String,
-    /// Namespace member identity (None for a flat conversion).
+    /// Namespace member identity (None for a flat conversion / primitive).
     pub ns: Option<String>,
     pub member: Option<String>,
-    /// Flat conversion endpoints (None for a namespace member).
+    /// Flat conversion endpoints (None for a namespace member / primitive).
     pub conv: Option<(CoreScalar, CoreScalar)>,
+    /// M5 internal primitive (None of the three identities above; the
+    /// label IS the runtime routine's name).
+    pub primitive: bool,
     /// The concrete type first observed at a reference site (call sites carry
     /// their own argument/result types).
     pub ty: CoreType,

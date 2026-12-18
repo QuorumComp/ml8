@@ -1,0 +1,4 @@
+let main = fun () ->
+    match Dir.list "./" with
+    | Ok l -> Print.u16 (List.length l)
+    | Error e -> Print.string "-E"

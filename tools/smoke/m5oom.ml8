@@ -1,0 +1,3 @@
+let main = fun () ->
+    let b = Bytes.create 65534 in
+    Print.u16 (Bytes.length b)

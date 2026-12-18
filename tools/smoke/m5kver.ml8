@@ -1,0 +1,4 @@
+let main = fun () ->
+    match Sys.kernel_version () with
+    | (ma, mi, mr) ->
+        (Print.u8 ma; Print.char '.'; Print.u8 mi; Print.char '.'; Print.u8 mr; Print.newline ())

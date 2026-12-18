@@ -1710,6 +1710,7 @@ impl<'p> MonoCtx<'p> {
             ns: Some(ns.to_string()),
             member: Some(member.to_string()),
             conv: None,
+            primitive: false,
             ty,
             span,
         });
@@ -1717,7 +1718,33 @@ impl<'p> MonoCtx<'p> {
         Ok(id)
     }
 
+    /// M5: a reserved `__ml8_*` internal primitive — the label IS the
+    /// runtime routine's name (the emitter hands it a hand-written body).
+    fn ensure_primitive_builtin(&mut self, name: &str, ty: CoreType, span: Span) -> Result<BuiltinId, CoreError> {
+        if let Some(&id) = self.builtin_by_label.get(name) {
+            return Ok(id);
+        }
+        let id = self.builtins.len() as BuiltinId;
+        self.builtins.push(CoreBuiltin {
+            id,
+            label: name.to_string(),
+            ns: None,
+            member: None,
+            conv: None,
+            primitive: true,
+            ty,
+            span,
+        });
+        self.builtin_by_label.insert(name.to_string(), id);
+        Ok(id)
+    }
+
     fn ensure_conv_builtin(&mut self, name: &str, ty: CoreType, span: Span) -> Result<BuiltinId, CoreError> {
+        // M5: reserved primitives share the builtin-reference path but get
+        // their own runtime targets (no conversion endpoints).
+        if crate::stdlib::is_primitive(name) {
+            return self.ensure_primitive_builtin(name, ty, span);
+        }
         let endpoints = parse_conversion(name)
             .ok_or_else(|| CoreError::new(span, format!("unknown builtin conversion `{name}`")))?;
         let label = format!("ml8_builtin_{name}");
@@ -1731,6 +1758,7 @@ impl<'p> MonoCtx<'p> {
             ns: None,
             member: None,
             conv: Some(endpoints),
+            primitive: false,
             ty,
             span,
         });
@@ -2285,9 +2313,18 @@ impl<'p> MonoCtx<'p> {
                 Ok(HeadResolution::Callee(CoreCallee::Builtin { builtin: bid }))
             }
             Some(Callee::Builtin { name }) => {
-                let (from, to) = parse_conversion(&name)
-                    .ok_or_else(|| CoreError::new(span, format!("unknown builtin conversion `{name}`")))?;
-                Ok(HeadResolution::Convert { from, to })
+                // M5: reserved `__ml8_*` primitives are runtime targets —
+                // head position lowers to a direct builtin call (the same
+                // shape as the namespace-member builtin path).
+                if crate::stdlib::is_primitive(&name) {
+                    let hty = self.conv_top(use_ty, span)?;
+                    let bid = self.ensure_primitive_builtin(&name, hty, span)?;
+                    Ok(HeadResolution::Callee(CoreCallee::Builtin { builtin: bid }))
+                } else {
+                    let (from, to) = parse_conversion(&name)
+                        .ok_or_else(|| CoreError::new(span, format!("unknown builtin conversion `{name}`")))?;
+                    Ok(HeadResolution::Convert { from, to })
+                }
             }
             Some(Callee::Ctor(_)) => Err(CoreError::new(
                 span,

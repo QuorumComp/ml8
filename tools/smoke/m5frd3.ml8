@@ -1,0 +1,11 @@
+let main = fun () ->
+    match File.open "ascii" with
+    | Ok f ->
+        let r = File.read f 3 in
+        let _c = File.close f in
+        match r with
+        | Ok b ->
+            let ok = Bytes.length b = 3 && Bytes.get b 0 = Some 78 && Bytes.get b 1 = Some 80 && Bytes.get b 2 = Some 0 in
+            Print.char (if ok then 'Y' else 'N')
+        | Error e -> Print.string "ERR"
+    | Error e -> Print.string "ERR"

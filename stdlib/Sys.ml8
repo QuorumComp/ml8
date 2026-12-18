@@ -1,0 +1,72 @@
+(* Sys.ml8 — kernel services (DESIGN-BRIEF §5).
+
+   Command line: KGetCommandLine (13) fills the 256-byte BSS_S buffer
+   from __ml8_cmdline_buffer with the kernel's tokenised command line —
+   a sequence of Pascal tokens [len : u8][bytes] terminated by a single
+   zero length byte; the first token is the program name; empty arguments
+   are not represented (§3.4; tokenizeCommandLine in
+   hc800/firmware/kernel/commandline.asm). The decoder trusts the
+   kernel's termination guarantee and stops defensively at the buffer
+   edge (a token starting at offset ≥ 255 could only overrun the buffer,
+   which a well-formed kernel buffer never contains).
+
+   read_char: KCharacterIn (7) polls — f nz means a character is
+   available, t carries the ASCII code (the kernel's own users gate on
+   j/z to wait). The availability bit is FLAGS_ZERO ($02) in the result's
+   F byte (the high half of the u16 raw.syscall returns).
+
+   kernel_version: KGetKernelVersion (18) writes major/minor/rev into an
+   8-byte struct at ft; a heap bytes block (≥ $4000) serves as the
+   struct. exit: __ml8_sys_exit restores the entry SPs and issues
+   SYS KExit (non-returning). *)
+
+let rec _tok_copy (b : bytes) (buf : u16) (start : u16) (j : u16) (len : u8) =
+    if j < u8_to_u16 len then
+        (raw.poke8 (raw.addr_of b + j) (raw.peek8 (buf + start + j)); _tok_copy b buf start (j + 1) len)
+    else
+        ()
+
+let _token (buf : u16) (start : u16) (len : u8) =
+    let b = Bytes.create (u8_to_u16 len) in
+    let _done = _tok_copy b buf start 0 len in
+    String.of_bytes b
+
+let rec _decode (buf : u16) (i : u16) (acc : list string) =
+    if i >= 255 then
+        List.rev acc
+    else
+        let len = raw.peek8 (buf + i) in
+        if len = 0 then
+            List.rev acc
+        else
+            let s = _token buf (i + 1) len in
+            _decode buf (i + 1 + u8_to_u16 len) (s :: acc)
+
+let command_line () =
+    let buf = __ml8_cmdline_buffer () in
+    let _r = raw.syscall 13 buf 0 0 in
+    _decode buf 0 []
+
+let args () =
+    match command_line () with
+    | [] -> []
+    | _ :: t -> t
+
+let read_char () =
+    let r = raw.syscall 7 0 0 0 in
+    if (r lsr 8) land 2 = 0 then
+        Some (u8_to_char (u16_to_u8 r))
+    else
+        None
+
+let print_error (code : u8) =
+    let _r = raw.syscall 12 (u8_to_u16 code) 0 0 in
+    ()
+
+let kernel_version () =
+    let b = Bytes.create 8 in
+    let addr = raw.addr_of b in
+    let _r = raw.syscall 18 addr 0 0 in
+    (raw.peek8 addr, raw.peek8 (addr + 1), raw.peek8 (addr + 2))
+
+let exit () = __ml8_sys_exit ()

@@ -19,6 +19,7 @@ pub mod lexer;
 pub mod mono;
 pub mod rc;
 pub mod span;
+pub mod stdlib;
 pub mod types;
 pub mod unify;
 

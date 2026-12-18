@@ -1,0 +1,26 @@
+(* Result.ml8 — result combinators (DESIGN-BRIEF §5). *)
+
+let map (f : 'a -> 'b) (r : result 'a 'e) =
+    match r with
+    | Ok x -> Ok (f x)
+    | Error e -> Error e
+
+let map_error (f : 'e -> 'f) (r : result 'a 'e) =
+    match r with
+    | Ok x -> Ok x
+    | Error e -> Error (f e)
+
+let bind (m : 'a -> result 'b 'e) (r : result 'a 'e) =
+    match r with
+    | Ok x -> m x
+    | Error e -> Error e
+
+let is_ok (r : result 'a 'e) =
+    match r with
+    | Ok _ -> true
+    | Error _ -> false
+
+let is_error (r : result 'a 'e) =
+    match r with
+    | Ok _ -> false
+    | Error _ -> true

@@ -1,0 +1,19 @@
+(* F-3 investigation probe — M5 acceptance record (IMPLEMENTATION-PLAN.md, M5
+   section). NOT part of any harness (cargo test / tools/smoke.py): known-
+   defect isolation probe. Run manually via tools/dbg_run.py (see README.md). *)
+(* isolation: tail-consumer listing, then manual open+scan WITHOUT mid-scan
+   client allocation *)
+let count (r : result (list (string * u32 * bool)) sys_error) =
+    match r with
+    | Ok l -> List.length l
+    | Error e -> 65535
+let main = fun () ->
+    let n1 = count (Dir.list "./") in
+    let db = Bytes.create 280 in
+    let dptr = raw.addr_of db in
+    let r = raw.syscall 10 dptr 0 0 in
+    (Print.u16 n1;
+     Print.char ' ';
+     Print.u16 (if (r lsr 8) land 2 = 2 then 1 else 0);
+     Print.char ' ';
+     Print.u8 (raw.peek8 (dptr + 2)))

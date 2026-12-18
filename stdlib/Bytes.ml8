@@ -1,0 +1,45 @@
+(* Bytes.ml8 — mutable byte buffers (DESIGN-BRIEF §5). create is
+   zero-filled; the representable-content ceiling is 65,533 bytes (§3.1)
+   and the overflow-safe allocation ceiling is a 65,531-byte payload —
+   above either bound the OOM trap is deterministic (the primitive's own
+   guard fires before the 16-bit length field could wrap; the allocator
+   rejects every payload above 65,531). get/set bounds-check here in ml8
+   (the raw primitives are unchecked by contract); copy/fill walk the
+   buffer through raw.addr_of/raw.peek8/raw.poke8 (byte-per-step jal —
+   correctness first, §7). *)
+
+let create (n : u16) = __ml8_bytes_create n
+
+let length (b : bytes) = __ml8_bytes_length b
+
+let get (b : bytes) (i : u16) =
+    if i < length b then
+        Some (raw.peek8 (raw.addr_of b + i))
+    else
+        None
+
+let set (b : bytes) (i : u16) (v : u8) =
+    if i < length b then
+        (raw.poke8 (raw.addr_of b + i) v; true)
+    else
+        false
+
+let rec _bfill (dst : u16) (i : u16) (n : u16) (v : u8) =
+    if i < n then
+        (raw.poke8 (dst + i) v; _bfill dst (i + 1) n v)
+    else
+        ()
+
+let fill (b : bytes) (v : u8) = _bfill (raw.addr_of b) 0 (length b) v
+
+let rec _bcopy (src : u16) (dst : u16) (i : u16) (n : u16) =
+    if i < n then
+        (raw.poke8 (dst + i) (raw.peek8 (src + i)); _bcopy src dst (i + 1) n)
+    else
+        ()
+
+let copy (b : bytes) =
+    let n = length b in
+    let r = create n in
+    let _done = _bcopy (raw.addr_of b) (raw.addr_of r) 0 n in
+    r

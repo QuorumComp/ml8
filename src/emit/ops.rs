@@ -280,9 +280,16 @@ impl<'p> Emitter<'p> {
                 self.store_ft_slot(dst + 1);
                 if is_add {
                     // carry = (rl <u ll) — one unsigned comparison, no flag
-                    // plumbing through the hub.
-                    self.load_slot_ft(dst + 1);
+                    // plumbing through the hub. ORDER MATTERS: load_slot_bc
+                    // routes through the FT hub (`ld ft,de` / `ld bc,ft`),
+                    // so it CLOBBERS FT — the FT operand must be loaded
+                    // last. (M5 escalation: the old FT-first order compared
+                    // ll against itself via the trampoline, so `geu` was
+                    // always taken and the +1 carry step never emitted —
+                    // every width-4 add lost its carry: 4294967295+1 did
+                    // not wrap.)
                     self.load_slot_bc(lp + 1);
+                    self.load_slot_ft(dst + 1);
                     self.il(1, "\tcmp\tft,bc");
                     let l_nc = self.fresh();
                     self.jump(Jump::Jcc("geu".into(), l_nc.clone()));
@@ -303,8 +310,15 @@ impl<'p> Emitter<'p> {
                 } else {
                     // borrow = (ll <u rl_lsw_original): compare the ORIGINAL
                     // low words (the stored result is the wrapped difference).
-                    self.load_slot_ft(lp + 1);
+                    // ORDER MATTERS: load_slot_bc clobbers FT (hub trampoline)
+                    // — the FT operand loads last. (M5 escalation: the old
+                    // FT-first order compared rl against itself, `geu` was
+                    // always taken and the -1 borrow step never ran — every
+                    // width-4 sub that borrowed lost it: `0 - 1` came out
+                    // 65535 instead of -1, and Print.i8/-i16 of negative
+                    // minima printed garbage magnitudes.)
                     self.load_slot_bc(rp + 1);
+                    self.load_slot_ft(lp + 1);
                     self.il(1, "\tcmp\tft,bc");
                     let l_nb = self.fresh();
                     self.jump(Jump::Jcc("geu".into(), l_nb.clone()));
@@ -809,8 +823,16 @@ impl<'p> Emitter<'p> {
                 self.il(4, "\tld\tft,$0000");
                 self.store_ft_slot(dst); // MSW = 0
             } else {
-                // Signed byte/word → wider: sign-extend the LSW, replicate
-                // the sign into the MSW.
+                // Signed byte/word → wider: sign-extend the LSW, then
+                // replicate the VALUE's sign bit into the MSW with
+                // RSA FT,15 (arithmetic shift — the fill is $FFFF for a
+                // negative value, $0000 otherwise). The old `ld t,f /
+                // ext` replicated the sign of the source's HIGH BYTE:
+                // for an i8 source that coincides with the value's sign,
+                // but for ANY i16 whose high byte is neither $00 nor
+                // $FF it was wrong — -1000 ($FC18) converted to
+                // $FFFCFC18 (-12616) and -32768 ($8000) to $FF808000.
+                // (M5 escalation: Print.i16/-32768 printed -8355840.)
                 if from_b_src(from) {
                     self.load_slot_t(s);
                     self.il(1, "\text");
@@ -818,9 +840,8 @@ impl<'p> Emitter<'p> {
                     self.load_slot_ft(s);
                 }
                 self.store_ft_slot(dst + 1); // LSW (extended)
-                self.il(1, "\tld\tt,f");
-                self.il(1, "\text");
-                self.store_ft_slot(dst); // MSW = sign byte ×2
+                self.il(2, format!("\t{}\tft,15", "rsa")); // FT := sign fill
+                self.store_ft_slot(dst); // MSW = sign fill
             }
             return Ok(VRef::Pair32(dst));
         }
@@ -997,11 +1018,23 @@ impl<'p> Emitter<'p> {
 
     /// Emit `T = (flags satisfy cc) ? 1 : 0`.
     fn result_bool(&mut self, cc: &str) -> Result<(), EmitError> {
+        // Bool materialisation: T = 1 when `cc`, else T = 0 — the same
+        // branch shape as the 32-bit ordering path (which was always
+        // right). The original shape parked T=0 first and jumped to a
+        // label placed AFTER the T=1 store, so every 8/16-bit
+        // integer/char comparison came out INVERTED — found by the M5
+        // stdlib smoke (String.get/Bytes.get/Print.string/Char
+        // classification all took the wrong branch silently; no M4
+        // runtime witness exercised non-32-bit ordering — compute.ml8
+        // uses equality only).
         let yes = self.fresh();
-        self.il(2, "\tld\tt,$00");
+        let l_end = self.fresh();
         self.jump(Jump::Jcc(cc.into(), yes.clone()));
-        self.il(2, "\tld\tt,$01");
+        self.il(2, "\tld\tt,$00");
+        self.jump(Jump::J(l_end.clone()));
         self.label(yes);
+        self.il(2, "\tld\tt,$01");
+        self.label(l_end);
         Ok(())
     }
 }

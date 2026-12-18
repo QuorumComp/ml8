@@ -1,0 +1,9 @@
+let main = fun () ->
+    match File.open "tb070k.bin" with
+    | Ok f ->
+        let r = File.read f 5000 in
+        let _c = File.close f in
+        match r with
+        | Ok b -> (Print.u16 (Bytes.length b); Print.char ' '; Print.u32 ((1 : u32) * 16777216); Print.newline ())
+        | Error e -> Print.string "ERR"
+    | Error e -> Print.string "ERR"

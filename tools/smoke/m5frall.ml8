@@ -1,0 +1,4 @@
+let main = fun () ->
+    match File.read_all "ascii" with
+    | Ok b -> Print.u16 (Bytes.length b : u16)
+    | Error e -> Print.string "ERR"

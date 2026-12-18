@@ -1002,23 +1002,27 @@ fn routine_region<'a>(asm: &'a str, label: &str) -> &'a str {
         Some(k) => li + 1 + k + 1,
         None => asm.len(),
     };
+    // Walk EVERY line from `s` to the next `ml8_` label or SECTION line
+    // (exclusive). (M5 note: the original walk re-found the newline from
+    // `search` and then started the line AFTER it — examining every OTHER
+    // line. It happened to terminate on the right label by line-count
+    // parity; any emission-length change flipped the parity and silently
+    // widened the region — witnessed when the udiv32 borrow-fold fix moved
+    // `ml8_umod32:` to an unexamined line and r2_udiv32_q_pair_shift_carries
+    // counted both routines' patterns.)
     let mut e = asm.len();
     let mut search = s;
     while search < asm.len() {
         let nl = match asm[search..].find('\n') {
-            Some(k) => search + k + 1,
+            Some(k) => search + k,
             None => break,
         };
-        let line_end = match asm[nl..].find('\n') {
-            Some(k) => nl + k,
-            None => asm.len(),
-        };
-        let line = asm[nl..line_end].trim_end();
+        let line = asm[search..nl].trim_end();
         if line.contains("SECTION") || (line.starts_with("ml8_") && !line.starts_with(label)) {
-            e = nl;
+            e = search;
             break;
         }
-        search = line_end + 1;
+        search = nl + 1;
     }
     &asm[s..e]
 }
@@ -1858,7 +1862,10 @@ fn r2_ordstr_keeps_byte_a_and_continues_on_equal() {
     let asm = emit_fixture("strings_cmp.ml8");
     let region = routine_region(&asm, "ml8_ordstr");
     assert!(region.contains("add\tft,de"), "the byte-b address must ride DE");
-    let park = idx_after(region, "ld\tc,t", 0, "side A parks byte_a in C");
+    // (M5 review C-2 note: the anchor is side A's full park sequence —
+    // the min-phase length dance also ends in `ld c,t`, so a bare first-
+    // `ld c,t` anchor would land in the wrong block.)
+    let park = idx_after(region, "add\tft,bc\n\tld\tt,(ft)\n\tld\tc,t", 0, "side A parks byte_a in C");
     let cmp = idx_after(region, "cmp\tt,c", park, "the byte compare");
     let between = &region[park..cmp];
     assert!(
@@ -1869,4 +1876,754 @@ fn r2_ordstr_keeps_byte_a_and_continues_on_equal() {
     // the loop re-entered (the old shape terminated on the first pair).
     let bump = idx_after(region, "pick\tde,1", cmp, "post-compare i bump");
     assert!(bump < region.len(), "equal bytes must advance i and continue");
+}
+
+// ---------------------------------------------------------------------------
+// M5 witnesses — runtime/codegen fixes found by the stdlib hardware battery
+// (see IMPLEMENTATION-PLAN.md M5 record). Each pins the emitted shape that
+// the fix produced, so a regression re-fails the suite without an emulator.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn m5_r1_signed_widen_sign_fills_via_rsa() {
+    // Signed 16→32 widening used to replicate the sign of the source's HIGH
+    // BYTE (`ld t,f` / `ext`), which is only correct for i8 sources: -1000
+    // ($FC18) converted to $FFFCFC18 instead of $FFFFFC18. The MSW is now
+    // filled with the VALUE's sign bit via `rsa ft,15`.
+    let asm = emit_ok("let main = fun () -> Print.i32 (i16_to_i32 (-1000))");
+    let region = routine_region(&asm, "ml8_fn_main");
+    idx_after(region, "rsa", 0, "the RSA sign-fill");
+    idx_after(region, "ft,15", 0, "shift count 15");
+    assert!(
+        !region.contains("ld\tt,f"),
+        "the old high-byte sign idiom must be gone"
+    );
+}
+
+#[test]
+fn m5_r2_width4_sub_borrow_check_loads_bc_first() {
+    // The 32-bit sub borrow test compares the ORIGINAL low words
+    // (ll <u rl). load_slot_bc routes through the FT hub, so it CLOBBERS FT:
+    // BC must be staged before the FT operand. The old FT-first order made
+    // the compare degenerate to rl vs rl (always geu → borrow never taken):
+    // `0 - 1` computed 65535 instead of -1.
+    let asm = emit_ok("let main = fun () -> Print.i32 (0 - (1 : i32))");
+    let region = routine_region(&asm, "ml8_fn_main");
+    let lines: Vec<&str> = region.split('\n').collect();
+    let mut found = false;
+    for i in 3..lines.len() {
+        if lines[i] != "\tcmp\tft,bc" { continue; }
+        let next = lines.get(i + 1).copied().unwrap_or("");
+        if !next.starts_with("\tj/geu") { continue; }
+        // Fixed shape: ld bc,ft / pick de,X / ld ft,de / cmp ft,bc / j/geu
+        if lines[i - 1] == "\tld\tft,de"
+            && lines[i - 2].starts_with("\tpick\tde,")
+            && lines[i - 3] == "\tld\tbc,ft"
+        {
+            found = true;
+            break;
+        }
+    }
+    assert!(found, "the BC-first borrow-check shape is not present");
+}
+
+#[test]
+fn m5_r3_width4_add_carry_check_loads_bc_first() {
+    // Same hazard as the sub borrow check, on the ADD carry path: the
+    // wrapped LSW result (FT) must be staged LAST, after the ll operand's
+    // BC trampoline — otherwise the carry test compares ll against itself
+    // and every width-4 add silently drops its carry.
+    let asm = emit_ok("let main = fun () -> Print.u32 ((4294967295 : u32) + (1 : u32))");
+    let region = routine_region(&asm, "ml8_fn_main");
+    let lines: Vec<&str> = region.split('\n').collect();
+    let mut found = false;
+    for i in 3..lines.len() {
+        if lines[i] != "\tcmp\tft,bc" { continue; }
+        let next = lines.get(i + 1).copied().unwrap_or("");
+        if !next.starts_with("\tj/geu") { continue; }
+        if lines[i - 1] == "\tld\tft,de"
+            && lines[i - 2].starts_with("\tpick\tde,")
+            && lines[i - 3] == "\tld\tbc,ft"
+        {
+            found = true;
+            break;
+        }
+    }
+    assert!(found, "the BC-first carry-check shape is not present");
+}
+
+#[test]
+fn m5_r4_eq_list_head_bytes_park_zero_extended() {
+    // The list-equality spine plan reads both head fields before comparing.
+    // A byte field read leaves the value in T while FT still holds the field
+    // ADDRESS; parking it without clearing F would stage the address — every
+    // same-shape pair compared equal. Each head read must park with
+    // `ld f,$00` first (byte-park hygiene).
+    let asm = emit_ok(
+        "let main = fun () -> Print.char (if ([1; 2; 3] : list i8) = [1; 2; 4] then 'Y' else 'N')",
+    );
+    let region = routine_region(&asm, "ml8_eq_list_i8");
+    let parks = region.matches("ld\tf,$00").count();
+    assert!(parks >= 2, "both head reads must park zero-extended (found {parks})");
+}
+
+#[test]
+fn m5_r5_primitive_routine_emitted_for_stdlib_use() {
+    // `String.get` lowers through the __ml8_string_get_byte primitive; its
+    // hand-written routine must appear in the emitted program.
+    let asm = emit_ok(
+        "let main = fun () -> Print.char (match String.get \"ab\" 0 with | Some c -> c | None -> 'z')",
+    );
+    assert!(
+        asm.contains("__ml8_string_get_byte"),
+        "the string-get-byte primitive routine must be emitted"
+    );
+}
+
+#[test]
+fn m5_r6_heap_lives_in_bss_s() {
+    // File/Dir structs and every heap block are ≥ $4000 (the kernel-invisible
+    // rule): the heap section must sit inside BSS_S, which the hc8s small
+    // model places in the shared $4000+ pool.
+    let asm = emit_ok("let main = fun () -> Print.u16 (Bytes.length (Bytes.create 4))");
+    let bss = idx_after(&asm, "SECTION\t\"Bss\",BSS_S", 0, "the BSS_S section");
+    let heap = idx_after(&asm, "\nml8_heap:", bss, "ml8_heap after the BSS_S marker");
+    assert!(heap > bss, "ml8_heap must be inside BSS_S");
+}
+
+#[test]
+fn m5_r7_mul32_cross_terms_land_in_the_high_word() {
+    // ml8_mul32 composed the partial products at the WRONG weight: with
+    // p = a_l*b_l (p_hi:p_lo) and q = a_l*b_m + a_m*b_l it computed
+    // res_lo = p_lo + q and res_hi = p_hi + carry(low add) — the cross terms
+    // entered at weight 1 instead of 2^16. Every product with a nonzero
+    // cross term was wrong: `1 * 65536` yielded 1, `2 * 65536` yielded 2,
+    // and File._read32 decoded a 70,000-byte file's Length as 4,465
+    // (misdiagnosed initially as a kernel fat32 defect — retracted; see the
+    // M5 record in IMPLEMENTATION-PLAN.md). Fixed composition mod 2^32:
+    // res_lo = p_lo (no add, no carry), res_hi = p_hi + q (wrapping); the
+    // ladder returns LSW = p_lo@2 and MSW = res_hi@7. End-to-end witness:
+    // the m5f70k smoke probe (File.read 5000 on a 70,000-byte file).
+    let asm = emit_ok("let main = fun () -> Print.u32 ((1 : u32) * 16777216)");
+    let region = routine_region(&asm, "ml8_mul32");
+    // The old low-word carry test (cmp ft,bc after the res_lo add) must be
+    // gone — and with it the computed res_lo slot: the low word is p_lo
+    // itself, so slot 6 is never written.
+    assert!(
+        !region.contains("cmp\tft,bc"),
+        "the low-word carry test must be gone (the cross terms no longer touch the low word)"
+    );
+    assert!(
+        !region.contains("stow\tde,6"),
+        "res_lo must not be materialised — the ladder's LSW is p_lo@2"
+    );
+    // res_hi = p_hi@1 + q@5 (wrapping): q staged in BC, then added to p_hi.
+    idx_after(
+        region,
+        "\tpick\tde,5\n\tld\tft,de\n\tld\tbc,ft\n\tpick\tde,1\n\tld\tft,de\n\tadd\tft,bc",
+        0,
+        "the high-word composition (q added to p_hi, not to p_lo)",
+    );
+    // The return ladder: LSW = p_lo@2 pushed, MSW = res_hi@7 loaded last.
+    idx_after(
+        region,
+        "\tpick\tde,2\n\tld\tft,de\n\tpush\tft\n\tpick\tde,7\n\tld\tft,de",
+        0,
+        "the return ladder (LSW = p_lo@2, MSW = res_hi@7)",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// M5 review round (2026-12-18) — the CMP/TST-writes-F hazard class.
+//
+// Only `cmp`/`tst` write the condition codes, and they write them into F —
+// the HIGH HALF of FT. Any 16-bit FT value (data or pointer) held across a
+// cmp/tst is therefore corrupted unless FT is reloaded first. The M5 review
+// found five live instances (drain's closure dispatch, ordstr's two length
+// compares + l_b_lt store, ml8_retain, the release entry, the list spine
+// loop); the fixes reload before every post-test FT-value use. The witnesses
+// below pin each fixed shape; the lint pins the CLASS: no emitted program
+// may read FT's value after a cmp/tst without an intervening FT rewrite.
+// ---------------------------------------------------------------------------
+
+/// Lint classification of one emitted line.
+#[derive(Clone, Copy, PartialEq)]
+enum Lk {
+    /// `cmp`/`tst` — writes F: FT's high byte becomes flags. `reads_ft`
+    /// records whether the operand ALSO reads FT (only then a hazard).
+    CmpTst,
+    /// Full FT write from a fresh source (`ld ft,*`, `pick ft,*`, `pop ft`,
+    /// `ext`).
+    FtWrite,
+    /// `ld f,*` — the emitter's explicit sanitise-before-park idiom (r2
+    /// udiv32 bit park, m5_r4 byte-field park): F becomes a known constant,
+    /// so a subsequent FT park is deliberate. Approximation, documented.
+    LdF,
+    /// Reads FT and writes it (`exg ft,X`, `add ft,*`, `sub ft,*`, …).
+    FtRw,
+    /// Reads FT's value without writing it (`ld bc,ft`, `ld (de),ft`,
+    /// `ld t,(ft)` — FT-as-pointer, `stow ft,k`, …).
+    FtRead,
+    /// T-only write (`ld t,*`, `sub t,*`, …) — the low byte is fresh, the
+    /// high byte stays whatever it was. The emitter's byte-class staging
+    /// (brief §3.6: 8-bit values live in the low byte): a store/park after
+    /// one is the documented byte-park idiom, not a pollution hazard.
+    TWrite,
+    /// T-only write whose source READS FT (`ld t,(ft)`, …) — hazard-checked
+    /// as a read, then marks the low byte fresh.
+    TFtRead,
+    /// `push ft` — the LCR-epilogue park: restored by the paired `pop ft`
+    /// before any consumer sees it. Documented non-hazard.
+    ParkFt,
+    /// `jal` — the callee writes FT (the return contract); the caller's
+    /// post-call FT discipline is fresh.
+    Call,
+    /// Control transfer.
+    Ctrl,
+    /// Anything else (directives, data, …).
+    Other,
+}
+
+/// The CMP/TST-writes-F hazard scanner (M5 review M-1, class level).
+///
+/// Models the emitted text as a small CFG and computes a fixpoint of
+/// "(FT's high byte is flag-derived AND no fresh T-write since) per line:
+///
+/// - `cmp`/`tst` (any operand) set the polluted state — every one writes F.
+///   A cmp/tst is a HAZARD only when its operand reads FT (`cmp ft,*`,
+///   `tst ft`): 8-bit operands (T/E/…) and other pairs survive a cmp/tst
+///   untouched, so `cmp t,$00` after `tst ft` is sound.
+/// - Full FT writes (`ld ft,*`, `pick ft,*`, `pop ft`, `ext`, `ld f,*` —
+///   the sanitise-before-park idiom) and `jal` (the callee's return
+///   contract rewrites FT) clear it.
+/// - T-only writes (`ld t,*`, `sub t,*`, …) keep the pollution but mark
+///   the low byte fresh: the emitter's byte-class staging parks a fresh
+///   byte with a deliberately-garbage high byte (brief §3.6), so a
+///   store/park after one is the documented idiom, not a hazard.
+/// - FT-value consumption while polluted-without-fresh-T is a hazard:
+///   `ld X,ft`, FT stores (`ld (de),ft`, the store_ft_slot exg sandwich —
+///   that is how the old C-2 shape parked a flags-polluted word), FT
+///   arithmetic, `(ft`-addressed accesses, `stow ft,k`, and a further
+///   `cmp ft,*`/`tst ft` (the old C-1 chain shape compared a polluted FT
+///   against every later code label).
+/// - Control flow: `j L` targets {L}; `j/cc L` targets {L, fallthrough};
+///   the far-jump trampoline (`j/!cc .LtrN` / `ld bc,X` / `j (bc)`) is
+///   covered by the generic rules (`j (bc)` after `ld bc,X` targets X).
+///   Labels are join points — entry state = OR over incoming edges, which
+///   is what catches the old ordstr C-2 (the polluted store sits BEHIND a
+///   conditional target, past a linear-scan repair on the other branch).
+///   Edges into an `ml8_*` routine label carry the CLEAN state (a routine
+///   entry re-establishes register discipline — the trap path reached
+///   through a trampoline starts fresh). Loops converge by iteration to
+///   the fixpoint (capped and asserted).
+///
+/// Documented approximations: the state pair is OR-ed at joins (lenient);
+/// `exg` does not propagate pollution to the partner register (the idiom
+/// leaves the partner dead or re-staged); lines unreachable from the entry
+/// are not analysed; this is a regression guard calibrated on the
+/// emitter's idioms, not a verifier.
+fn lint_ft_clobbers(asm: &str) -> Vec<String> {
+    // ---- classify every line -------------------------------------------
+    #[derive(Clone)]
+    struct Ins {
+        kind: Lk,
+        reads_ft: bool, // cmp/tst: does the operand read FT?
+        target: Option<String>, // jump target label (Ctrl lines)
+        text: String,
+    }
+    let mut ins: Vec<Ins> = Vec::new();
+    for raw in asm.lines() {
+        let t = raw.trim();
+        if t.is_empty() || t.starts_with(';') {
+            ins.push(Ins { kind: Lk::Other, reads_ft: false, target: None, text: t.to_string() });
+            continue;
+        }
+        if t.ends_with(':') && !t.contains(char::is_whitespace) {
+            // label definition line (`name:` — any prefix: `ml8_fn_*`,
+            // `.Le12`, `.Ltr3`, local names…)
+            let name = t.trim_end_matches(':').to_string();
+            ins.push(Ins { kind: Lk::Other, reads_ft: false, target: Some(name), text: t.to_string() });
+            continue;
+        }
+        let toks: Vec<&str> = t.split_whitespace().collect();
+        let m = toks[0];
+        let ops: Vec<String> = toks[1..].iter().map(|s| s.to_string()).collect();
+        let op1 = ops.first().map(|s| s.as_str()).unwrap_or("");
+        let kind;
+        let reads_ft = false;
+        if m == "cmp" || m == "tst" {
+            kind = Lk::CmpTst;
+            let reads = ops.iter().any(|o| o.split(',').any(|p| p == "ft"));
+            ins.push(Ins { kind, reads_ft: reads, target: None, text: t.to_string() });
+            continue;
+        } else if m == "ext" {
+            kind = Lk::FtWrite; // sign/zero-extend T into FT — a full write
+        } else if m == "ld" && !ops.is_empty() {
+            let (dst, src) = match op1.split_once(',') {
+                Some((d, s)) => (d.to_string(), s.to_string()),
+                None => (op1.to_string(), String::new()),
+            };
+            if dst == "ft" {
+                kind = Lk::FtWrite;
+            } else if dst == "f" {
+                kind = Lk::LdF;
+            } else if dst == "t" {
+                kind = if src.contains("(ft") { Lk::TFtRead } else { Lk::TWrite };
+            } else if src == "ft" || dst.contains("(ft") || src.contains("(ft") {
+                kind = Lk::FtRead;
+            } else {
+                kind = Lk::Other;
+            }
+        } else if matches!(m, "add" | "sub" | "and" | "or" | "xor" | "rs" | "ls" | "rsa" | "neg") {
+            // operands ride as one token ("t,$01", "ft,bc") — split them
+            let reg = op1.split(',').next().unwrap_or("");
+            kind = if reg == "ft" {
+                Lk::FtRw
+            } else if reg == "t" {
+                Lk::TWrite
+            } else {
+                Lk::Other
+            };
+        } else if m == "exg" && ops.iter().any(|o| o.split(',').any(|p| p == "ft")) {
+            kind = Lk::FtRw;
+        } else if m == "push" && op1 == "ft" {
+            kind = Lk::ParkFt;
+        } else if m == "pop" && op1 == "ft" {
+            kind = Lk::FtWrite;
+        } else if m == "pick" && op1.starts_with("ft") {
+            kind = Lk::FtWrite;
+        } else if m == "stow" && op1.starts_with("ft") {
+            kind = Lk::FtRead;
+        } else if m == "jal" {
+            kind = Lk::Call;
+        } else if m == "j" || m.starts_with("j/") {
+            kind = Lk::Ctrl;
+        } else {
+            kind = Lk::Other;
+        }
+        let tgt = if kind == Lk::Ctrl {
+            ops.last().map(|s| s.trim_end_matches(':').to_string())
+        } else {
+            None
+        };
+        ins.push(Ins { kind, reads_ft, target: tgt, text: t.to_string() });
+    }
+    let n = ins.len();
+    // ---- label table -----------------------------------------------------
+    let mut label_at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (i, l) in ins.iter().enumerate() {
+        if l.text.ends_with(':') && !l.text.contains(char::is_whitespace) {
+            if let Some(name) = &l.target {
+                label_at.entry(name.clone()).or_insert(i);
+            }
+        }
+    }
+    // ---- successors: (target line, resets-to-clean) ------------------------
+    let mut succ: Vec<Vec<(usize, bool)>> = vec![Vec::new(); n];
+    for i in 0..n {
+        let l = &ins[i];
+        let fallthrough = || -> Vec<(usize, bool)> {
+            if i + 1 < n { vec![(i + 1, false)] } else { Vec::new() }
+        };
+        if l.text.is_empty() || l.text.starts_with(';') || l.text.ends_with(':') {
+            succ[i] = fallthrough();
+            continue;
+        }
+        match l.kind {
+            Lk::Ctrl => {
+                let t = l.target.clone().unwrap_or_default();
+                if t == "(bc)" || t.starts_with("(bc") {
+                    // indirect through BC: the trampoline's `ld bc,X`
+                    let mut j = i as isize - 1;
+                    while j >= 0 {
+                        let pt = ins[j as usize].text.as_str();
+                        if pt.starts_with("ld\tbc,") || pt.starts_with("ld bc,") {
+                            let lbl = pt.trim_start_matches("ld\tbc,").trim_start_matches("ld bc,");
+                            if let Some(&ti) = label_at.get(lbl) {
+                                succ[i].push((ti, lbl.starts_with("ml8_")));
+                            }
+                            break;
+                        }
+                        if pt.ends_with(':') || pt.starts_with('j') || pt.starts_with("jal") {
+                            break;
+                        }
+                        j -= 1;
+                    }
+                } else if t.starts_with('(') {
+                    // return / indirect-unknown: no successors (region end)
+                } else if let Some(&ti) = label_at.get(&t) {
+                    succ[i].push((ti, t.starts_with("ml8_")));
+                    if l.text.starts_with("j/") {
+                        succ[i].extend(fallthrough()); // conditional: also falls through
+                    }
+                }
+            }
+            _ => {
+                // jal and everything else falls through
+                succ[i] = fallthrough();
+            }
+        }
+    }
+    // ---- fixpoint over (polluted, fresh-T) states ----------------------------
+    // polluted = FT's high byte is flag-derived; fresh = the low byte was
+    // written since. A consumption hazard needs polluted && !fresh.
+    let mut e_p = vec![false; n];
+    let mut e_f = vec![false; n];
+    let mut x_p = vec![false; n];
+    let mut x_f = vec![false; n];
+    let mut converged = false;
+    for _pass in 0..=n {
+        let mut changed = false;
+        for i in 0..n {
+            let mut p = false;
+            let mut f = false;
+            for (pl, ss) in succ.iter().enumerate() {
+                for &(ti, reset) in ss {
+                    if ti != i {
+                        continue;
+                    }
+                    if reset {
+                        continue; // ml8_* entry: clean discipline
+                    }
+                    if x_p[pl] {
+                        p = true;
+                    }
+                    if x_f[pl] {
+                        f = true;
+                    }
+                }
+            }
+            if i == 0 {
+                p = false;
+                f = false;
+            }
+            if p != e_p[i] {
+                e_p[i] = p;
+                changed = true;
+            }
+            if f != e_f[i] {
+                e_f[i] = f;
+                changed = true;
+            }
+            let (xp, xf) = match ins[i].kind {
+                // CMP/TST write F but NOT T — a fresh low byte survives the
+                // test (the emitter's byte-park convention, brief §3.6).
+                Lk::CmpTst => (true, e_f[i]),
+                // The callee's return contract rewrites FT — post-call the
+                // value is fresh (a unit call's dead FT read is the
+                // caller-saved class, out of this lint's scope).
+                Lk::Call => (false, true),
+                Lk::FtWrite | Lk::LdF | Lk::FtRw => (false, false),
+                Lk::TWrite | Lk::TFtRead => (e_p[i], true),
+                Lk::FtRead | Lk::ParkFt | Lk::Other | Lk::Ctrl => (e_p[i], e_f[i]),
+            };
+            if xp != x_p[i] {
+                x_p[i] = xp;
+                changed = true;
+            }
+            if xf != x_f[i] {
+                x_f[i] = xf;
+                changed = true;
+            }
+        }
+        if !changed {
+            converged = true;
+            break;
+        }
+    }
+    assert!(converged, "lint fixpoint did not converge");
+    // ---- report hazards from the stable states ------------------------------
+    let mut hazards: Vec<String> = Vec::new();
+    for i in 0..n {
+        if !(e_p[i] && !e_f[i]) {
+            continue;
+        }
+        let hit = match ins[i].kind {
+            Lk::CmpTst => ins[i].reads_ft,
+            Lk::FtRw | Lk::FtRead | Lk::TFtRead => true,
+            _ => false,
+        };
+        if hit {
+            hazards.push(format!("line {}: {} (FT read while its high byte is flag-derived)", i + 1, ins[i].text));
+        }
+    }
+    hazards
+}
+
+/// Synthetic pre-fix shapes: each MUST be flagged by the lint. These are the
+/// five M5-review defect shapes, minimised to their hazard core.
+#[test]
+fn m5_lint_flags_the_pre_fix_shapes() {
+    let shapes: &[(&str, &str)] = &[
+        // C-1: the drain dispatch chain — one code load, then a cmp per
+        // entry: every cmp after the first reads the polluted FT.
+        ("c1-drain-chain",
+         "\tpush\tde\n\tld\tft,de\n\tadd\tft,4\n\texg\tft,bc\n\tld\tt,(bc+)\n\tld\tf,(bc+)\n\tdisp:\n\tld\tbc,code_a\n\tcmp\tft,bc\n\tj/ne\t nxt1\n\tjal\tdtor_a\n\tj\tdisp_end\n nxt1:\n\tld\tbc,code_b\n\tcmp\tft,bc\n\tj/ne\tdisp_end\n\tjal\tdtor_b\ndisp_end:\n\tnop\n"),
+        // C-2: ordstr's l_b_lt — the CMP pollutes F, the branch target
+        // stores FT straight into the min slot (the la path repairs FT
+        // linearly; the join keeps the pollution).
+        ("c2-ordstr-store",
+         "\tpick\tde,3\n\tld\tft,de\n\tadd\tft,4\n\texg\tft,bc\n\tld\tt,(bc+)\n\tld\tf,(bc+)\n\tld\tbc,ft\n\tpick\tde,4\n\tld\tft,de\n\tadd\tft,4\n\texg\tft,bc\n\tld\tt,(bc+)\n\tld\tf,(bc+)\n\tcmp\tft,bc\n\tj/ltu\tblt\n\tld\tft,bc\n\texg\tft,de\n\tstow\tde,2\n\texg\tft,de\n\tj\thave\nblt:\n\texg\tft,de\n\tstow\tde,2\n\texg\tft,de\nhave:\n\tld\tft,$0000\n"),
+        // M-1: ml8_retain — tst then add without a reload.
+        ("m1-retain",
+         "\tpick\tde,1\n\tld\tft,(de)\n\ttst\tft\n\tj/eq\tepi\n\tadd\tft,1\n\tld\t(de),ft\nepi:\n\tpop\tde\n\tj\t(hl)\n"),
+        // M-1: the release entry — sub after tst, and the store label
+        // reached with a polluted FT.
+        ("m1-release-entry",
+         "\tpick\tde,3\n\tld\tft,(de)\n\ttst\tft\n\tj/eq\tepi\n\tsub\tft,1\n\ttst\tft\n\tj/ne\tstore\n\tld\tbc,wl\n\tld\tft,(bc)\n\tld\t(de),ft\n\texg\tft,de\n\tld\t(bc),ft\n\tj\tepi\nstore:\n\tld\t(de),ft\nepi:\n\tpop\tde\n\tpop\tde\n\tpop\tde\n\tj\t(hl)\n"),
+        // M-1: the list spine loop — cmp against 1 with a polluted FT.
+        ("m1-spine-loop",
+         "\tpick\tde,2\n\tld\tft,(de)\n\ttst\tft\n\tj/eq\tcase0\n\tld\tbc,$0001\n\tcmp\tft,bc\n\tj/ne\tcase2\n\tnop\n case2:\n\tnop\n case0:\n\tnop\n"),
+    ];
+    for (name, src) in shapes {
+        let h = lint_ft_clobbers(src);
+        assert!(
+            !h.is_empty(),
+            "{name}: the lint must flag the pre-fix shape (it silently regressed)"
+        );
+    }
+    // And the fixed shapes of the same cores must be clean.
+    let fixed: &[(&str, &str)] = &[
+        ("c1-fixed",
+         "\tpush\tde\n\tdisp:\n\tld\tft,de\n\tadd\tft,4\n\texg\tft,bc\n\tld\tt,(bc+)\n\tld\tf,(bc+)\n\tld\tbc,code_a\n\tcmp\tft,bc\n\tj/ne\t nxt1\n\tjal\tdtor_a\n\tj\tdisp_end\n nxt1:\n\tld\tft,de\n\tadd\tft,4\n\texg\tft,bc\n\tld\tt,(bc+)\n\tld\tf,(bc+)\n\tld\tbc,code_b\n\tcmp\tft,bc\n\tj/ne\tdisp_end\n\tjal\tdtor_b\ndisp_end:\n\tnop\n"),
+        ("c2-fixed",
+         "\tpick\tde,3\n\tld\tft,de\n\tadd\tft,4\n\texg\tft,bc\n\tld\tt,(bc+)\n\tld\tf,(bc+)\n\texg\tft,de\n\tstow\tde,3\n\texg\tft,de\n\tpick\tde,4\n\tld\tft,de\n\tadd\tft,4\n\texg\tft,bc\n\tld\tt,(bc+)\n\tld\tf,(bc+)\n\texg\tft,de\n\tstow\tde,4\n\texg\tft,de\n\tpick\tde,3\n\tld\tt,d\n\tld\tb,t\n\tld\tt,e\n\tld\tc,t\n\tpick\tde,4\n\tld\tft,de\n\tcmp\tft,bc\n\tj/ltu\tblt\n\tld\tft,bc\n\texg\tft,de\n\tstow\tde,2\n\texg\tft,de\n\tj\thave\nblt:\n\tpick\tde,4\n\tld\tft,de\n\texg\tft,de\n\tstow\tde,2\n\texg\tft,de\nhave:\n\tld\tft,$0000\n"),
+        ("m1-retain-fixed",
+         "\tpick\tde,1\n\tld\tft,(de)\n\ttst\tft\n\tj/eq\tepi\n\tld\tft,(de)\n\tadd\tft,1\n\tld\t(de),ft\nepi:\n\tpop\tde\n\tj\t(hl)\n"),
+        ("m1-release-fixed",
+         "\tpick\tde,3\n\tld\tft,(de)\n\ttst\tft\n\tj/eq\tepi\n\tld\tft,(de)\n\tsub\tft,1\n\ttst\tft\n\tj/ne\tstore\n\tld\tbc,wl\n\tld\tft,(bc)\n\tld\t(de),ft\n\texg\tft,de\n\tld\t(bc),ft\n\tj\tepi\nstore:\n\tld\tft,(de)\n\tsub\tft,1\n\tld\t(de),ft\nepi:\n\tpop\tde\n\tpop\tde\n\tpop\tde\n\tj\t(hl)\n"),
+        ("m1-spine-fixed",
+         "\tpick\tde,2\n\tld\tft,(de)\n\ttst\tft\n\tj/eq\tcase0\n\tld\tbc,$0001\n\tld\tft,(de)\n\tcmp\tft,bc\n\tj/ne\tcase2\n\tnop\n case2:\n\tnop\n case0:\n\tnop\n"),
+    ];
+    for (name, src) in fixed {
+        let h = lint_ft_clobbers(src);
+        assert!(h.is_empty(), "{name}: the fixed shape must be clean, got {h:?}");
+    }
+}
+
+/// The class sweep: every fixture, every smoke probe source, and a
+/// kitchen-sink program must lint clean.
+#[test]
+fn m5_lint_no_hazard_in_current_emissions() {
+    let mut sources: Vec<(String, String)> = Vec::new();
+    for f in FIXTURES {
+        sources.push((format!("fixture:{f}"), emit_fixture(f)));
+    }
+    let smoke_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tools")
+        .join("smoke");
+    let mut names: Vec<String> = std::fs::read_dir(&smoke_dir)
+        .unwrap_or_else(|e| panic!("smoke dir: {e}"))
+        .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+        .filter(|n| n.ends_with(".ml8"))
+        .collect();
+    names.sort();
+    for n in names {
+        let src = std::fs::read_to_string(smoke_dir.join(&n))
+            .unwrap_or_else(|e| panic!("read {n}: {e}"));
+        sources.push((format!("smoke:{n}"), emit_ok(&src)));
+    }
+    // Kitchen sink: closures (two codes), string ordering, Dir, file, wide
+    // arithmetic — in one program.
+    let sink = r#"
+let main = fun () ->
+    let l = [1; 2; 3] in
+    let e = List.exists (fun x -> x = 2) l in
+    let f = List.for_all (fun x -> x > 0) l in
+    let c = String.compare "ab" "abc" in
+    let d = File.read_all "nope.ml8" in
+    let dr = Dir.list "./" in
+    let n = (match dr with | Ok l2 -> List.length l2 | Error x -> 0) in
+    let q = (12345678 : u32) * (65536 : u32) in
+    let r = 100 / (7 : i32) in
+    let s = String.concat "ab" "cd" in
+    (Print.char (if e && f && c = -1 then 'Y' else 'N');
+     Print.u16 n;
+     Print.u32 q;
+     Print.i32 r;
+     Print.string s;
+     Print.u16 (Bytes.length (match d with | Ok b -> b | Error x -> Bytes.create 0)))
+"#;
+    sources.push(("sink".to_string(), emit_ok(sink)));
+    let mut bad: Vec<String> = Vec::new();
+    for (name, asm) in &sources {
+        let h = lint_ft_clobbers(asm);
+        if !h.is_empty() {
+            bad.push(format!("{name}: {}", h.join(" | ")));
+        }
+    }
+    assert!(bad.is_empty(), "CMP/TST-FT hazards found:\n{}", bad.join("\n"));
+}
+
+// -- M5 review-fix site witnesses: the fixed shapes, pinned ------------------
+
+/// The region's non-empty lines, trimmed.
+fn region_lines(asm: &str, label: &str) -> Vec<String> {
+    routine_region(asm, label)
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty() && !l.starts_with(';'))
+        .collect()
+}
+
+/// The C-1 witness source: three closure codes die through the drain.
+const WIT_CLOSURES: &str = "let main = fun () ->\n\
+     let l = [1; 2; 3] in\n\
+     let e = List.exists (fun x -> x = 2) l in\n\
+     let f = List.for_all (fun x -> x > 0) l in\n\
+     Print.char (if e && f then 'Y' else 'N')";
+
+#[test]
+fn m5_r8_drain_dispatch_reloads_the_code_word_per_entry() {
+    // C-1 (root cause of the escalated "defect B" corruption): `cmp`
+    // writes its flags into F — the high half of FT — so the old
+    // load-once-per-chain dispatch left every entry after the first
+    // comparing (flags<<8)|code_lo against the label: no later code ever
+    // matched, the record fell through without running its destructor,
+    // and the pushed arg cell leaked — the DE-ring drift that corrupted
+    // whatever ran next (victims moved with program shape). Each entry
+    // now reloads the record pointer from DE (intact until its
+    // destructor) and re-reads the code word before its compare.
+    let asm = emit_ok(WIT_CLOSURES);
+    let region = routine_region(&asm, "ml8_drain");
+    let borrow = "exg\tft,bc\n\tld\tt,(bc+)\n\tld\tf,(bc+)\n\tld\tbc,";
+    let reload = region.matches(borrow).count();
+    assert!(reload >= 2, "expected >= 2 dispatch entries, got {reload}");
+    assert_eq!(
+        region.matches("cmp\tft,bc").count(),
+        reload,
+        "every dispatch compare must be preceded by its own code-word reload"
+    );
+    assert_eq!(
+        region.matches("ld\tft,de\n\tadd\tft,4\n\texg\tft,bc").count(),
+        reload,
+        "each entry must reload the record pointer from DE before the borrow load"
+    );
+    assert_eq!(
+        region.matches("jal\tml8_dtor_cl").count(),
+        reload,
+        "one destructor call per code"
+    );
+    // The behavioural witness: smoke probe m5cl2 (EF4:10).
+}
+
+#[test]
+fn m5_r9_ordstr_stages_lengths_bc_safe_and_reloads_lb() {
+    // C-2 (two hazards, one root): (1) the general-pair borrow load
+    // CLOBBERS BC — the old shape staged BC=la and then re-loaded lb
+    // through the borrow, so every length compare compared lb against a
+    // stale block pointer (>= $4000): the compare ALWAYS borrowed,
+    // j/ltu fired on every input, and every common-prefix finish
+    // returned +1 (String.compare(x,x) = +1!). The lengths now ride
+    // slots la@3/lb@4; BC is staged from la with T-only writes (D/E are
+    // HIGH/LOW — high goes to B, low to C), and FT = lb loads last via
+    // pick/ld-ft (which never touch BC). (2) `cmp` pollutes F, so the
+    // l_b_lt path reloads lb from its slot before storing the min (the
+    // old shape parked (flags<<8)|lb_lo).
+    let asm = emit_ok("let main = fun () -> Print.i8 (String.compare \"ab\" \"abc\")");
+    let region = routine_region(&asm, "ml8_ordstr");
+    let dance = "pick\tde,3\n\tld\tt,d\n\tld\tb,t\n\tld\tt,e\n\tld\tc,t";
+    assert_eq!(
+        region.matches(dance).count(),
+        2,
+        "the BC=la staging must appear twice (min computation + common-prefix finish)"
+    );
+    assert!(
+        !region.contains("ld\tt,d\n\tld\tc,t"),
+        "the byte-SWAPPED staging (which multiplied la by 256) must be gone"
+    );
+    assert!(
+        region.contains("pick\tde,4\n\tld\tft,de\n\texg\tft,de\n\tstow\tde,2"),
+        "l_b_lt must reload lb from its slot before storing the min"
+    );
+    assert!(
+        region.contains("pick\tde,5") && region.contains("pick\tde,6"),
+        "the params must be read from their shifted slots (four locals now)"
+    );
+    // The behavioural witness: smoke probe m5cmp (1,-1,1,-1,0,-1,1,0).
+}
+
+#[test]
+fn m5_r10_retain_reloads_rc_after_the_test() {
+    // M-1: TST writes its flags into F (FT's high half) — rc must be
+    // reloaded before the increment; an rc of 256+ stored back as
+    // (flags<<8)|rc_lo+1, silently collapsing the count.
+    let asm = emit_ok("let main = fun () -> Print.u16 (Bytes.length (Bytes.create 4))");
+    let lines = region_lines(&asm, "ml8_retain");
+    let i = lines.iter().position(|l| l == "tst\tft").expect("tst ft in ml8_retain");
+    assert!(lines[i + 1].starts_with("j/eq"), "the rc==0 branch must consume the flags first");
+    assert_eq!(lines[i + 2], "ld\tft,(de)", "rc must be RELOADED after the test");
+    assert_eq!(lines[i + 3], "add\tft,1");
+    assert_eq!(lines[i + 4], "ld\t(de),ft");
+    // The behavioural witness: smoke probe m5rc256 (45-1 44-1).
+}
+
+#[test]
+fn m5_r11_release_entry_reloads_rc_before_sub_and_store() {
+    // M-1: same hazard in the release entry — the dead-check decrement
+    // AND the store path both ran on a flags-clobbered FT before the fix
+    // (an rc of 256+ stored back as its low byte).
+    let asm = emit_ok(WIT_CLOSURES);
+    let lines = region_lines(&asm, "ml8_release_cl");
+    let mut subs = 0;
+    for (i, l) in lines.iter().enumerate() {
+        if l == "sub\tft,1" {
+            subs += 1;
+            assert!(
+                i > 0 && lines[i - 1] == "ld\tft,(de)",
+                "sub ft,1 at line {i} must follow an rc reload"
+            );
+        }
+    }
+    assert_eq!(subs, 2, "the dead-check and the store path each decrement");
+    let i = lines.iter().position(|l| l == "tst\tft").expect("tst ft");
+    assert!(lines[i + 1].starts_with("j/eq"), "the immortal branch consumes the flags first");
+    assert_eq!(lines[i + 2], "ld\tft,(de)");
+}
+
+#[test]
+fn m5_r12_spine_release_reloads_tail_rc_before_the_compare() {
+    // M-1: the list spine loop compared a TST-clobbered rc_t against 1 —
+    // a tail with rc >= 256 could compare as 1 and free a shared cell as
+    // if exclusive. DE still holds the tail pointer (tst/j/ld-bc never
+    // write it), so the reload is one instruction.
+    let asm = emit_ok(WIT_CLOSURES);
+    let region = routine_region(&asm, "ml8_dtor_list_i8");
+    assert!(
+        region.contains("ld\tbc,$0001\n\tld\tft,(de)\n\tcmp\tft,bc"),
+        "the tail-rc compare must reload rc_t after the test"
+    );
+}
+
+#[test]
+fn m5_r13_dir_list_closes_on_every_open_success_path() {
+    // C-3: fat32's dirOpen allocates an index sector per open BEFORE the
+    // first pre-read, so every path that resolved the volume must issue
+    // KCloseDirectory (17): the collect outcome (Ok AND the mid-scan
+    // Error) and the empty-directory code=0 quirk. A genuine open
+    // failure allocated nothing: no close there.
+    let asm = emit_ok(
+        "let main = fun () ->\n\
+         match Dir.list \"./\" with\n\
+         | Ok l -> Print.u16 (List.length l)\n\
+         | Error x -> Print.newline ()",
+    );
+    let region = routine_region(&asm, "ml8_fn_Dir__list");
+    let close = "ld\tde,$0011";
+    let pos: Vec<usize> = region.match_indices(close).map(|(i, _)| i).collect();
+    assert_eq!(pos.len(), 2, "two close sites: the collect outcome and the empty-directory path");
+    let open_i = region.find("ld\tde,$000A").expect("the open staging (n=10)");
+    let collect_i = region.find("jal\tml8_fn_Dir____collect").expect("the collect call");
+    assert!(
+        open_i < collect_i && collect_i < pos[0] && pos[0] < pos[1],
+        "open < collect < close1 < close2"
+    );
+    for &p in &pos {
+        let end = (p + 400).min(region.len());
+        assert!(
+            region[p..end].contains("jal\tml8_ns_raw_syscall"),
+            "a close staging must reach the syscall stub"
+        );
+    }
+    // The behavioural witness: smoke probe m5dirl (N N N identical).
 }

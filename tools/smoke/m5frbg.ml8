@@ -1,0 +1,10 @@
+let main = fun () ->
+    match File.open "ascii" with
+    | Ok f ->
+        let r = File.read f 65534 in
+        let _c = File.close f in
+        match r with
+        | Ok b -> Print.string "OK?"
+        | Error TooLarge -> Print.string "TL"
+        | Error e -> Print.string "OTHER"
+    | Error e -> Print.string "ERR"

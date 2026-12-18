@@ -1,0 +1,23 @@
+(* m5cmp.ml8 — M5 review C-2 probe: the String.compare battery. The
+   min-length path stored FT after `cmp ft,bc` had written its flags
+   into F, so every lb < la case parked (flags<<8)|lb_lo as the compare
+   length and read past the string end ("mnopAB" vs "mnop" came out -1).
+   Cases: unequal both directions, common prefix both directions (incl.
+   the reviewer's "mnopAB"/"mnop"), equal, empty vs nonempty both ways.
+   Expected after the fix: 1,-1,1,-1,0,-1,1,0 *)
+let main = fun () ->
+    (Print.i8 (String.compare "abcd" "abcX");
+     Print.char ',';
+     Print.i8 (String.compare "abcX" "abcd");
+     Print.char ',';
+     Print.i8 (String.compare "mnopAB" "mnop");
+     Print.char ',';
+     Print.i8 (String.compare "mnop" "mnopAB");
+     Print.char ',';
+     Print.i8 (String.compare "same" "same");
+     Print.char ',';
+     Print.i8 (String.compare "" "a");
+     Print.char ',';
+     Print.i8 (String.compare "a" "");
+     Print.char ',';
+     Print.i8 (String.compare "" ""))

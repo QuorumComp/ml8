@@ -71,7 +71,7 @@ CHUNK = 2_000_000          # instructions per poll slice
 BOOT_BUDGET = 120          # slices before the first Ready.
 RUN_BUDGET = 600           # slices for a program itself
 
-# (source, NP name on the volume, heap flag)
+# (source, NP name on the volume, heap flag[, pre-typed command text])
 PROGRAMS = [
     ("compute.ml8",  "COMPUTE.NP", None),
     ("dirty_a.ml8",  "DIRTYA.NP",  None),
@@ -79,7 +79,42 @@ PROGRAMS = [
     ("trap_div.ml8", "TRAPD.NP",   None),
     ("trap_sys.ml8", "TRAPS.NP",   None),
     ("trap_oom.ml8", "TRAPO.NP",   "--heap 512"),
+    # -- M5: stdlib acceptance probes. Every entry is a hardware-verified
+    # shape (single-concern programs; the folded multi-closure battery shapes
+    # trip an open M4 codegen defect — see the M5 record in
+    # IMPLEMENTATION-PLAN.md). The optional 4th element is typed between the
+    # program name and the newline (command arguments — the kernel tokenizes
+    # the whole line; key codes mean ASCII-UPPER yields the lowercase char).
+    ("m5dec.ml8",   "M5DEC.NP",  None),   # Print decimals, signed minima/maxima
+    ("m5char.ml8",  "M5CHAR.NP", None),   # Char classification battery
+    ("m5eq.ml8",    "M5EQ.NP",   None),   # structural-equality battery
+    ("m5fop.ml8",   "M5FOP.NP",  None),   # File.open/close on the image's `ascii`
+    ("m5frd3.ml8",  "M5FRD3.NP", None),   # File.read content check
+    ("m5frd0.ml8",  "M5FRD0.NP", None),   # read f 0 → Ok(empty), offset kept
+    ("m5fcl.ml8",   "M5FCL.NP",  None),   # closed handle → NotAvailable
+    ("m5frbg.ml8",  "M5FRBG.NP", None),   # read f 65534 → TooLarge up front
+    ("m5frall.ml8", "M5FRAL.NP", None),   # read_all → 166 bytes
+    ("m5rlgb.ml8",  "M5RLGB.NP", None),   # read_all >65,533 → TooLarge (TB196.BIN)
+    ("m5oom.ml8",   "M5OOM.NP",  None),   # Bytes.create 65534 → OOM trap
+    ("m5kver.ml8",  "M5KVER.NP", None),   # Sys.kernel_version
+    ("m5exit.ml8",  "M5EXIT.NP", None),   # Sys.exit back to the prompt
+    ("m5args.ml8",  "M5ARGS.NP", None, "FOO BAR"),   # Sys.args/command_line
+    ("m5dir.ml8",   "M5DIR.NP",  None),   # Dir.list "./"
+    ("m5f70k.ml8",  "M5F70K.NP", None),   # File.read 5000 on a 70,000-byte file (mul32 high-word path)
+    # -- M5 review fixes (C-1/C-2/C-3/M-1/m-2): before/after-verified probes --
+    ("m5cl2.ml8",   "M5CL2.NP",  None),   # C-1: three closure codes + sentinels (defect-B shape)
+    ("m5cmp.ml8",   "M5CMP.NP",  None),   # C-2: String.compare battery (prefix/equal/empty)
+    ("m5dirl.ml8",  "M5DIRL.NP", None),   # C-3: repeated Dir.list — close fix must not disturb re-listing
+    ("m5rc256.ml8", "M5RC256.NP", None),  # M-1: retain/release at rc >= 256 (poke-and-read rc field)
+    ("m5frz.ml8",   "M5FRZ.NP",  None),   # m-2: read f 0 on a CLOSED handle -> Ok empty (ruling pin)
 ]
+
+# Files on disk-base.img.xz (update when the image changes) — the Dir probe's
+# entry count is base + every staged NP + the extra staged data file.
+BASE_IMG_FILES = 13
+EXTRA_STAGED_FILES = 2  # TB196.BIN + TB070K.BIN
+M5_DIR_COUNT = str(BASE_IMG_FILES + EXTRA_STAGED_FILES
+                   + len(set(e[1] for e in PROGRAMS)))
 
 # What each run must show on the UART capture (exact bytes; None = the
 # delta must be empty) and the string the screen must carry after the echo
@@ -91,6 +126,29 @@ EXPECT = {
     3: ("ml8: division by zero\n", None),
     4: ("ml8: invalid syscall\n", None),
     5: ("ml8: out of memory\n", None),
+    # M5 probes (see PROGRAMS above).
+    6: (None, "-128--32768--2147483648-255-65535-4294967295"),
+    7: (None, " Y "),
+    8: (None, "ABCDEFGHI"),
+    9: (None, "OK"),
+    10: (None, " Y "),
+    11: (None, "0-Y"),
+    12: (None, "NA"),
+    13: (None, "TL"),
+    14: (None, "166"),
+    15: (None, "TL"),
+    16: ("ml8: out of memory\n", None),
+    17: (None, "0.1.0"),
+    18: (None, "BE"),
+    19: (None, "2 foo"),
+    20: (None, M5_DIR_COUNT),
+    21: (None, "5000 16777216"),
+    # M5 review-fix probes (see PROGRAMS above).
+    22: (None, "EF4:10"),                  # C-1: exists/for_all/length/fold all correct
+    23: (None, "1,-1,1,-1,0,-1,1,0"),      # C-2: compare battery
+    24: (None, f"{M5_DIR_COUNT} {M5_DIR_COUNT} {M5_DIR_COUNT}"),  # C-3: identical re-listings
+    25: (None, "45-1 44-1"),               # M-1: rc 300 -> retain -> 301 -> release -> 300
+    26: (None, "0"),                       # m-2: closed handle, read f 0 -> Ok empty
 }
 
 
@@ -154,7 +212,8 @@ def build(td):
     bdir = os.path.join(td, "build")
     os.makedirs(bdir, exist_ok=True)
     out = {}
-    for src, np, heap in PROGRAMS:
+    for entry in PROGRAMS:
+        src, np, heap = entry[0], entry[1], entry[2]
         if np in out:
             continue
         stem = src[:-4]
@@ -203,6 +262,28 @@ def run():
         subprocess.run([MCOPY, "-s", "-o", "-i", os.path.join(td, "run.img"),
                         stage, "::" + np], check=True, cwd=td,
                        stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+
+    # Data files for the File probes. TB196.BIN (196,606 bytes) is above the
+    # 65,533-byte read_all ceiling → TooLarge (m5rlgb). TB070K.BIN (70,000
+    # bytes) exercises the >64-KiB Length decode end-to-end (m5f70k): the
+    # kernel's fat32 Length/Offset decode was verified correct on a clean
+    # build for 166/65535/65536/65537/70000/131072/196606-byte files — the
+    # earlier "kernel mis-stores Length above 64 KiB" finding was actually
+    # ml8's own ml8_mul32 adding its cross terms at weight 1 instead of 2^16
+    # (File._read32 decoded 70,000 as 4,465); fixed in the runtime, witness
+    # m5_r7 + this probe. See the M5 record in IMPLEMENTATION-PLAN.md.
+    big = os.path.join(td, "TB196.BIN")
+    with open(big, "wb") as f:
+        f.write(b"\0" * 196606)
+    subprocess.run([MCOPY, "-o", "-i", os.path.join(td, "run.img"),
+                    big, "::TB196.BIN"], check=True, cwd=td,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    big70 = os.path.join(td, "TB070K.BIN")
+    with open(big70, "wb") as f:
+        f.write(b"\0" * 70000)
+    subprocess.run([MCOPY, "-o", "-i", os.path.join(td, "run.img"),
+                    big70, "::TB070K.BIN"], check=True, cwd=td,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
 
     # Launch: headless + fast + debug port; -u enables the UART file host
     # (KDebugCharacterOut characters → emulator stdout → uart_out).
@@ -268,10 +349,12 @@ def run():
             return 1
         print("--- kernel booted to Ready.")
 
-        for i, (src, np, _heap) in enumerate(PROGRAMS):
+        for i, entry in enumerate(PROGRAMS):
+            src, np, _heap = entry[0], entry[1], entry[2]
+            _pre = entry[3] if len(entry) > 3 else ""
             want_uart, want_screen = EXPECT[i]
             before_uart = os.path.getsize(uart_out)
-            d.type(np + "\n")
+            d.type(np + ((" " + _pre) if _pre else "") + "\n")
             slice_max = CHUNK
             finished = False
             lines = []
@@ -282,7 +365,7 @@ def run():
                 d.cmd({"cmd": "cont", "max": slice_max})
                 cur = d.screen()
                 echo = next((j for j, ln in reversed(list(enumerate(cur)))
-                             if ln.strip().upper() == np.upper()), None)
+                             if ln.strip().upper().startswith(np.upper())), None)
                 if echo is not None and any("Ready." in ln and np.upper() not in ln.upper()
                                             for ln in cur[echo + 1:]):
                     lines = cur[echo:]

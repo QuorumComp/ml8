@@ -1,0 +1,26 @@
+(* Option.ml8 — option combinators (DESIGN-BRIEF §5). *)
+
+let map (f : 'a -> 'b) (o : option 'a) =
+    match o with
+    | Some x -> Some (f x)
+    | None -> None
+
+let bind (m : 'a -> option 'b) (o : option 'a) =
+    match o with
+    | Some x -> m x
+    | None -> None
+
+let is_some (o : option 'a) =
+    match o with
+    | Some _ -> true
+    | None -> false
+
+let is_none (o : option 'a) =
+    match o with
+    | Some _ -> false
+    | None -> true
+
+let default (d : 'a) (o : option 'a) =
+    match o with
+    | Some x -> x
+    | None -> d

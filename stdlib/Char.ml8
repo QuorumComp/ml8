@@ -1,0 +1,19 @@
+(* Char.ml8 — char conversions and ASCII classification (DESIGN-BRIEF §5).
+   ASCII only: the classes below are the ASCII ranges; char ordering is
+   unsigned-byte order (§3.1 ordered domain). *)
+
+let to_u8 (c : char) = char_to_u8 c
+
+let of_u8 (v : u8) = u8_to_char v
+
+let is_digit (c : char) = c >= '0' && c <= '9'
+
+let is_alpha (c : char) = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+
+let is_alnum (c : char) = is_digit c || is_alpha c
+
+let is_space (c : char) = c = ' ' || c = '\t' || c = '\n' || c = '\r'
+
+let is_upper (c : char) = c >= 'A' && c <= 'Z'
+
+let is_lower (c : char) = c >= 'a' && c <= 'z'

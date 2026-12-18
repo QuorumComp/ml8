@@ -150,6 +150,14 @@ impl<'p> Emitter<'p> {
         s.push_str("\n; The heap (ml8_heap — BSS_S, --heap bytes)\n");
         s.push_str("ml8_heap:\n");
         s.push_str(&format!("\tDS\t{}\n", self.heap_size));
+        // M5: the command-line buffer — only when Sys.command_line (the
+        // `__ml8_cmdline_buffer` primitive) is reachable. BSS_S placement
+        // keeps it ≥ $4000 (the kernel-invisible-below rule).
+        if self.needs.primitives.iter().any(|p| p == "__ml8_cmdline_buffer") {
+            s.push_str("\n; M5: the 256-byte KGetCommandLine destination buffer (BSS_S ≥ $4000)\n");
+            s.push_str("ml8_cmdline_buf:\n");
+            s.push_str("\tDS\t256\n");
+        }
         s.push_str("\n; Runtime control words — EXPLICITLY initialised at startup (the kernel\n");
         s.push_str("; neither zeroes nor loads BSS; stale residue must never reach an alloc/release)\n");
         s.push_str("ml8_heap_base:\tDS\t2\n");
@@ -605,6 +613,11 @@ impl<'p> Emitter<'p> {
         if self.needs.raw.contains("syscall") {
             self.emit_raw_syscall()?;
         }
+        // M5: the reserved `__ml8_*` internal primitives (stdlib-only
+        // runtime helpers — brief §3.4; see the section below).
+        if !self.needs.primitives.is_empty() {
+            self.emit_primitives()?;
+        }
         for &(from, to) in &self.needs.convs.clone() {
             self.emit_conversion_fn(from, to)?;
         }
@@ -943,6 +956,11 @@ impl<'p> Emitter<'p> {
         self.il(1, "\ttst\tft");
         let l_epi = self.fresh();
         self.jump(Jump::Jcc("eq".into(), l_epi.clone()));
+        // TST wrote its flags into F — the high half of FT — so FT is no
+        // longer rc. Reload before the increment (M5 review M-1: an rc of
+        // 256+ stored back as (flags<<8)|rc_lo + 1, silently collapsing the
+        // count; the reload keeps every width correct). DE still holds ptr.
+        self.il(4, "\tld\tft,(de)");
         self.il(2, "\tadd\tft,1");
         self.il(4, "\tld\t(de),ft");
         self.label(l_epi);
@@ -1000,15 +1018,26 @@ impl<'p> Emitter<'p> {
                 // chain. The old shape labelled the destructor's fallthrough
                 // as the hit target, so EVERY record ran EVERY closure
                 // destructor. K5: the code word loads through the borrow.
+                // M5 review C-1: the code word is reloaded BEFORE EVERY
+                // comparison. `cmp` writes its flags into F — the high half of
+                // FT — so the old shape (load the code once, then one `cmp`
+                // per entry) left every entry after the first comparing
+                // (flags<<8)|code_lo against the label: no later code ever
+                // matched, the record fell through the whole chain without
+                // running its destructor, and the pushed arg cell leaked (the
+                // DE ring drifted — the root cause of the escalated
+                // "defect B" shape-dependent corruption). DE keeps the live
+                // block pointer throughout: the record stays intact until its
+                // destructor consumes it.
                 self.il(1, "\tpush\tde"); // the arg cell = the record
-                self.il(1, "\tld\tft,de");
-                self.il(2, "\tadd\tft,4");
-                self.load_word_ft(); // FT = code
                 let codes = self.needs.cl_codes.clone();
                 let l_chain = self.fresh();
                 for &fid in &codes {
                     let code_label = self.fn_at(fid).label.clone();
                     let l_next = self.fresh();
+                    self.il(1, "\tld\tft,de"); // reload the record pointer (DE intact)
+                    self.il(2, "\tadd\tft,4");
+                    self.load_word_ft(); // FT = code (the borrow leaves BC dead)
                     self.il(4, format!("\tld\tbc,{code_label}"));
                     self.il(1, "\tcmp\tft,bc");
                     self.jump(Jump::Jcc("ne".into(), l_next.clone()));
@@ -1136,6 +1165,395 @@ impl<'p> Emitter<'p> {
             self.il(1, "\tj\t(hl)");
         }
         self.blank();
+        Ok(())
+    }
+
+    // =========================================================================
+    // M5 internal primitives (`__ml8_*`)
+    // =========================================================================
+    //
+    // The reserved primitive surface the stdlib sources compile against
+    // (crate::stdlib::PRIMITIVE_NAMES — user code can never reference these;
+    // the inference intrinsics layer closes before the user declarations).
+    // Each is a hand-written runtime routine under its own name, following
+    // the pinned internal ABI (DE-ring frame + args, results per class, HL
+    // link). Block layouts (brief §3.3): header {rc:u16, size:u16} at +0,
+    // payload at +4; string/bytes payload = length:u16 at +0 then data, so
+    // the data starts at block+6 (`raw.addr_of` agrees). The allocator
+    // initialises rc=1 and size on both paths — these routines write only
+    // the length field / zero-fill.
+    //
+    // Ceiling discipline (§3.1/§3.3): a bytes/string block's payload is
+    // 2 + content; the allocator rejects payloads above 65,531 (the
+    // overflow-safe bound) and the content format ceiling is 65,533. The
+    // create/concat guards below fire ABOVE the allocator bound only where
+    // the 16-bit length computation could otherwise wrap (n ≥ 65,534);
+    // every oversize request still ends in the one deterministic OOM trap.
+
+    /// Dispatch every referenced primitive (first-encounter order — deterministic).
+    fn emit_primitives(&mut self) -> Result<(), EmitError> {
+        for name in self.needs.primitives.clone() {
+            match name.as_str() {
+                "__ml8_bytes_create" => self.emit_prim_bytes_create()?,
+                "__ml8_bytes_length" => self.emit_prim_seq_length("__ml8_bytes_length")?,
+                "__ml8_string_length" => self.emit_prim_seq_length("__ml8_string_length")?,
+                "__ml8_string_get_byte" => self.emit_prim_string_get_byte()?,
+                "__ml8_string_from_bytes" => self.emit_prim_string_from_bytes()?,
+                "__ml8_string_concat" => self.emit_prim_string_concat()?,
+                "__ml8_file_alloc" => self.emit_prim_file_alloc()?,
+                "__ml8_file_ptr" => self.emit_prim_file_ptr()?,
+                "__ml8_cmdline_buffer" => self.emit_prim_cmdline_buffer()?,
+                "__ml8_sys_exit" => self.emit_prim_sys_exit()?,
+                other => {
+                    return Err(EmitError::internal(format!("unknown internal primitive `{other}`")))
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The iterative block-copy loop (the ml8_eqseq addressing idiom):
+    /// `[db + i] = [src + 6 + i]` for `i < n`. `db_slot` holds the
+    /// destination DATA address, `src_slot` the source block pointer,
+    /// `n_slot` the byte count, `i_slot` the index. All slot traffic rides
+    /// DE; BC is re-derived per iteration (never a carry register — the M4
+    //  eqseq escalation collision); the byte is loaded fresh per iteration
+    /// so no register carries it across the address computations.
+    fn emit_block_copy(&mut self, db_slot: u16, src_slot: u16, n_slot: u16, i_slot: u16) {
+        // i = 0.
+        self.il(4, "\tld\tft,$0000");
+        self.store_ft_slot(i_slot);
+        let l_loop = self.fresh();
+        let l_done = self.fresh();
+        self.label(l_loop.clone());
+        // i == n → done.
+        self.il(2, format!("\tpick\tde,{}", i_slot));
+        self.il(1, "\tld\tft,de");
+        self.il(1, "\tld\tbc,ft");
+        self.load_slot(n_slot);
+        self.il(1, "\tcmp\tft,bc");
+        self.jump(Jump::Jcc("eq".into(), l_done.clone()));
+        // dst address → BC: db + i (i rides DE; BC free).
+        self.load_slot(db_slot);
+        self.il(2, format!("\tpick\tde,{}", i_slot));
+        self.il(2, "\tadd\tft,de");
+        self.il(1, "\tld\tbc,ft");
+        // src byte → T: [src + 6 + i].
+        self.load_slot(src_slot);
+        self.il(2, "\tadd\tft,6");
+        self.il(2, format!("\tpick\tde,{}", i_slot));
+        self.il(2, "\tadd\tft,de");
+        self.il(1, "\tld\tt,(ft)");
+        // store (the poke8 idiom: address in BC, byte in T).
+        self.il(3, "\tld\t(bc),t");
+        // i += 1.
+        self.il(2, format!("\tpick\tde,{}", i_slot));
+        self.il(1, "\tld\tft,de");
+        self.il(2, "\tadd\tft,1");
+        self.store_ft_slot(i_slot);
+        self.jump(Jump::J(l_loop.clone()));
+        self.label(l_done);
+    }
+
+    /// The iterative zero-fill loop: `[db + i] = 0` for `i < n`.
+    fn emit_zero_fill(&mut self, db_slot: u16, n_slot: u16, i_slot: u16) {
+        self.il(4, "\tld\tft,$0000");
+        self.store_ft_slot(i_slot);
+        let l_loop = self.fresh();
+        let l_done = self.fresh();
+        self.label(l_loop.clone());
+        self.il(2, format!("\tpick\tde,{}", i_slot));
+        self.il(1, "\tld\tft,de");
+        self.il(1, "\tld\tbc,ft");
+        self.load_slot(n_slot);
+        self.il(1, "\tcmp\tft,bc");
+        self.jump(Jump::Jcc("eq".into(), l_done.clone()));
+        // dst address → BC, zero via T, store.
+        self.load_slot(db_slot);
+        self.il(2, format!("\tpick\tde,{}", i_slot));
+        self.il(2, "\tadd\tft,de");
+        self.il(1, "\tld\tbc,ft");
+        self.il(2, "\tld\tt,$00");
+        self.il(3, "\tld\t(bc),t");
+        self.il(2, format!("\tpick\tde,{}", i_slot));
+        self.il(1, "\tld\tft,de");
+        self.il(2, "\tadd\tft,1");
+        self.store_ft_slot(i_slot);
+        self.jump(Jump::J(l_loop.clone()));
+        self.label(l_done);
+    }
+
+    /// __ml8_bytes_create(n) -> bytes — allocate the zero-filled block
+    /// (payload = 2 + n), write the length field, zero-fill the data.
+    /// n ≥ 65,530 takes the OOM trap here (payload above the allocatable
+    /// ceiling, and n ≥ 65,534 would wrap the 16-bit length computation);
+    /// the allocator independently rejects every payload above 65,531.
+    fn emit_prim_bytes_create(&mut self) -> Result<(), EmitError> {
+        self.comment("__ml8_bytes_create(n) -> bytes — zero-filled block; OOM trap above the ceiling");
+        // Locals: s_ptr@1, s_i@2, s_db@3, s_msw@4, s_lsw@5; param n@6.
+        self.begin_routine("__ml8_bytes_create", 5, 1, true);
+        let p_n = self.rparam(0);
+        // Guard: n > 65,529 → the payload (n+2) exceeds the allocatable
+        // ceiling (or the length field would wrap). One trap, one message.
+        self.load_slot(p_n);
+        self.il(4, "\tld\tbc,$FFE9"); // 65,529
+        self.il(1, "\tcmp\tft,bc");
+        self.jump(Jump::Jcc("gtu".into(), "ml8_trap_oom".into()));
+        // size32 = {MSW: 0, LSW: n+2} (n+2 ≤ 65,531 here — no wrap).
+        self.load_slot(p_n);
+        self.il(2, "\tadd\tft,2");
+        self.store_ft_slot(5);
+        self.il(4, "\tld\tft,$0000");
+        self.store_ft_slot(4);
+        self.rcall("ml8_alloc", &[(4, 2)]);
+        // ptr → s_ptr.
+        self.to_slot(&VRef::FT, 1)?;
+        // [ptr+4..5] = n (the length field; the allocator wrote rc/size).
+        self.load_slot(p_n);
+        self.il(2, "\tpick\tde,1");
+        self.il(2, "\tadd\tde,4");
+        self.il(4, "\tld\t(de),ft");
+        // s_db = ptr+6 (the data address), then zero-fill [db, db+n).
+        self.load_slot(1);
+        self.il(2, "\tadd\tft,6");
+        self.store_ft_slot(3);
+        self.emit_zero_fill(3, p_n, 2);
+        // Return ptr (Word).
+        self.load_slot(1);
+        self.emit_epilogue(ValueClass::Word, &VRef::FT)?;
+        self.ctx = None;
+        self.blank();
+        Ok(())
+    }
+
+    /// __ml8_bytes_length / __ml8_string_length (p) -> u16 — the content
+    /// length: the u16 length field at payload+0 = block+4 (string and
+    /// bytes share the block shape, brief §3.3).
+    fn emit_prim_seq_length(&mut self, label: &str) -> Result<(), EmitError> {
+        self.comment(format!("{label}(p) -> u16 — the content length field at block+4"));
+        self.begin_routine(label, 0, 1, false);
+        let p = self.rparam(0);
+        self.load_slot(p);
+        self.il(2, "\tadd\tft,4");
+        self.load_word_ft(); // K5: FT = [block+4..5]
+        self.emit_epilogue(ValueClass::Word, &VRef::FT)?;
+        self.ctx = None;
+        self.blank();
+        Ok(())
+    }
+
+    /// __ml8_string_get_byte(s, i) -> u8 — the byte at string index i.
+    /// UNCHECKED by contract: the stdlib bounds-checks via
+    /// __ml8_string_length before calling (the raw.peek8 discipline).
+    fn emit_prim_string_get_byte(&mut self) -> Result<(), EmitError> {
+        self.comment("__ml8_string_get_byte(s, i) -> u8 — byte at [s+6+i] (unchecked; stdlib bounds-checks)");
+        // Param cells: s@1, i@2. BC = i first, then the address rides FT.
+        self.begin_routine("__ml8_string_get_byte", 0, 2, false);
+        let p_s = self.rparam(0);
+        let p_i = self.rparam(1);
+        self.il(2, format!("\tpick\tde,{}", p_i));
+        self.il(1, "\tld\tft,de");
+        self.il(1, "\tld\tbc,ft"); // BC = i
+        self.load_slot(p_s);
+        self.il(2, "\tadd\tft,6");
+        self.il(2, "\tadd\tft,bc"); // FT = s+6+i
+        self.il(1, "\tld\tt,(ft)"); // T = the byte (FT consumed — fine)
+        self.emit_epilogue(ValueClass::Byte, &VRef::T)?;
+        self.ctx = None;
+        self.blank();
+        Ok(())
+    }
+
+    /// __ml8_string_from_bytes(b) -> string — copy a bytes block into a
+    /// fresh immutable string block (length field + data; the M4 review's
+    /// copy-loop discipline: per-iteration addressing, no carry registers).
+    fn emit_prim_string_from_bytes(&mut self) -> Result<(), EmitError> {
+        self.comment("__ml8_string_from_bytes(b) -> string — fresh block, length + data copied");
+        // Locals: s_n@1, s_p2@2, s_i@3, s_db@4, s_msw@5, s_lsw@6; param b@7.
+        self.begin_routine("__ml8_string_from_bytes", 6, 1, true);
+        let p_b = self.rparam(0);
+        // n = [b+4].
+        self.load_slot(p_b);
+        self.il(2, "\tadd\tft,4");
+        self.load_word_ft();
+        self.store_ft_slot(1);
+        // Guard: n > 65,529 → the payload (n+2) would exceed the ceiling
+        // (legitimate bytes never do — create rejects those).
+        self.load_slot(1);
+        self.il(4, "\tld\tbc,$FFE9");
+        self.il(1, "\tcmp\tft,bc");
+        self.jump(Jump::Jcc("gtu".into(), "ml8_trap_oom".into()));
+        // p2 = alloc({0, n+2}).
+        self.load_slot(1);
+        self.il(2, "\tadd\tft,2");
+        self.store_ft_slot(6);
+        self.il(4, "\tld\tft,$0000");
+        self.store_ft_slot(5);
+        self.rcall("ml8_alloc", &[(5, 2)]);
+        self.to_slot(&VRef::FT, 2)?;
+        // [p2+4..5] = n.
+        self.load_slot(1);
+        self.il(2, "\tpick\tde,2");
+        self.il(2, "\tadd\tde,4");
+        self.il(4, "\tld\t(de),ft");
+        // s_db = p2+6; copy [b+6+i] → [db+i] for i < n.
+        self.load_slot(2);
+        self.il(2, "\tadd\tft,6");
+        self.store_ft_slot(4);
+        self.emit_block_copy(4, p_b, 1, 3);
+        // Return p2 (Word).
+        self.load_slot(2);
+        self.emit_epilogue(ValueClass::Word, &VRef::FT)?;
+        self.ctx = None;
+        self.blank();
+        Ok(())
+    }
+
+    /// __ml8_string_concat(a, b) -> string — the one primitive whose guard
+    /// cannot live in ml8: a total above the 65,533 representable ceiling
+    /// (or a 32-bit wrap of the two lengths) takes the OOM trap, which only
+    /// runtime code can do. Both halves are copied through the block-copy
+    /// loop; the allocator re-checks the payload ceiling independently.
+    fn emit_prim_string_concat(&mut self) -> Result<(), EmitError> {
+        self.comment("__ml8_string_concat(a, b) -> string — total above the ceiling takes the OOM trap");
+        // Locals: s_la@1, s_lb@2, s_tot@3, s_pa@4, s_db@5, s_i@6,
+        //         s_msw@7, s_lsw@8; params a@9, b@10.
+        self.begin_routine("__ml8_string_concat", 8, 2, true);
+        let p_a = self.rparam(0);
+        let p_b = self.rparam(1);
+        // la = [a+4]; lb = [b+4].
+        self.load_slot(p_a);
+        self.il(2, "\tadd\tft,4");
+        self.load_word_ft();
+        self.store_ft_slot(1);
+        self.load_slot(p_b);
+        self.il(2, "\tadd\tft,4");
+        self.load_word_ft();
+        self.store_ft_slot(2);
+        // sum = la + lb (16-bit add; the wrap is detected below).
+        self.load_slot(2);
+        self.il(1, "\tld\tbc,ft"); // BC = lb
+        self.load_slot(1);
+        self.il(2, "\tadd\tft,bc"); // FT = la+lb
+        self.store_ft_slot(3);
+        // Wrap: sum < la (unsigned) ⟺ the sum passed 65,535 → trap.
+        self.il(2, "\tpick\tde,1");
+        self.il(1, "\tld\tft,de");
+        self.il(1, "\tld\tbc,ft"); // BC = la
+        self.load_slot(3);
+        self.il(1, "\tcmp\tft,bc");
+        self.jump(Jump::Jcc("ltu".into(), "ml8_trap_oom".into()));
+        // Ceiling: sum > 65,533 → trap (the format bound on content).
+        self.load_slot(3);
+        self.il(4, "\tld\tbc,$FFFD"); // 65,533
+        self.il(1, "\tcmp\tft,bc");
+        self.jump(Jump::Jcc("gtu".into(), "ml8_trap_oom".into()));
+        // p = alloc({0, sum+2}) — sum+2 ≤ 65,535 here (no wrap); the
+        // allocator rejects payloads above 65,531 (sum ≥ 65,530).
+        self.load_slot(3);
+        self.il(2, "\tadd\tft,2");
+        self.store_ft_slot(8);
+        self.il(4, "\tld\tft,$0000");
+        self.store_ft_slot(7);
+        self.rcall("ml8_alloc", &[(7, 2)]);
+        self.to_slot(&VRef::FT, 4)?;
+        // [p+4..5] = sum.
+        self.load_slot(3);
+        self.il(2, "\tpick\tde,4");
+        self.il(2, "\tadd\tde,4");
+        self.il(4, "\tld\t(de),ft");
+        // Copy #1: a's bytes → p+6.
+        self.load_slot(4);
+        self.il(2, "\tadd\tft,6");
+        self.store_ft_slot(5);
+        self.emit_block_copy(5, p_a, 1, 6);
+        // Copy #2: b's bytes → p+6+la.
+        self.load_slot(1);
+        self.il(1, "\tld\tbc,ft"); // BC = la
+        self.load_slot(4);
+        self.il(2, "\tadd\tft,6");
+        self.il(2, "\tadd\tft,bc");
+        self.store_ft_slot(5);
+        self.emit_block_copy(5, p_b, 2, 6);
+        // Return p (Word).
+        self.load_slot(4);
+        self.emit_epilogue(ValueClass::Word, &VRef::FT)?;
+        self.ctx = None;
+        self.blank();
+        Ok(())
+    }
+
+    /// __ml8_file_alloc() -> file — allocate/zero the handle block: header
+    /// + the 28-byte kernel file struct (payload = 28; BSS_S placement keeps
+    /// it ≥ $4000, the kernel-invisible-below rule). The kernel re-clears
+    /// and fills the struct on open; the zero-fill gives a deterministic
+    /// state before that (volume pointer = 0).
+    fn emit_prim_file_alloc(&mut self) -> Result<(), EmitError> {
+        self.comment("__ml8_file_alloc() -> file — zeroed 28-byte kernel-struct block");
+        // Locals: s_p@1, s_msw@2, s_lsw@3; param unit@4.
+        self.begin_routine("__ml8_file_alloc", 3, 1, true);
+        // p = alloc({0, 28}).
+        self.il(4, "\tld\tft,$001C"); // 28
+        self.store_ft_slot(3);
+        self.il(4, "\tld\tft,$0000");
+        self.store_ft_slot(2);
+        self.rcall("ml8_alloc", &[(2, 2)]);
+        self.to_slot(&VRef::FT, 1)?;
+        // Zero the payload [p+4, p+32): DE walker + the DJ F counter
+        // (28 ≤ 255; the stepped store preserves F, DJ tests its own result).
+        self.il(2, "\tpick\tde,1");
+        self.il(2, "\tadd\tde,4");
+        self.il(2, "\tld\tt,$00");
+        self.il(2, "\tld\tf,$1C"); // 28
+        let l_zero = self.fresh();
+        self.label(l_zero.clone());
+        self.il(1, "\tld\t(de+),t");
+        self.il(2, format!("\tdj\tf,{}", l_zero));
+        // Return p (Word).
+        self.load_slot(1);
+        self.emit_epilogue(ValueClass::Word, &VRef::FT)?;
+        self.ctx = None;
+        self.blank();
+        Ok(())
+    }
+
+    /// __ml8_file_ptr(f) -> u16 — the handle's payload/struct address
+    /// (block+4): the pointer the file syscalls take (≥ $4000 by placement).
+    fn emit_prim_file_ptr(&mut self) -> Result<(), EmitError> {
+        self.comment("__ml8_file_ptr(f) -> u16 — the struct address (block+4)");
+        self.begin_routine("__ml8_file_ptr", 0, 1, false);
+        let p = self.rparam(0);
+        self.load_slot(p);
+        self.il(2, "\tadd\tft,4");
+        self.emit_epilogue(ValueClass::Word, &VRef::FT)?;
+        self.ctx = None;
+        self.blank();
+        Ok(())
+    }
+
+    /// __ml8_cmdline_buffer() -> u16 — the address of the 256-byte BSS_S
+    /// buffer KGetCommandLine fills (§3.4).
+    fn emit_prim_cmdline_buffer(&mut self) -> Result<(), EmitError> {
+        self.comment("__ml8_cmdline_buffer() -> u16 — the 256-byte BSS_S command-line buffer");
+        self.begin_routine("__ml8_cmdline_buffer", 0, 1, false);
+        self.il(4, "\tld\tft,ml8_cmdline_buf");
+        self.emit_epilogue(ValueClass::Word, &VRef::FT)?;
+        self.ctx = None;
+        self.blank();
+        Ok(())
+    }
+
+    /// __ml8_sys_exit() -> unit — the shared exit path: restore the entry
+    /// SPs then SYS KExit (non-returning; brief §3.6). `ml8_exit` is the
+    /// startup fall-through's label — the same sequence Sys.exit and the
+    /// normal return take; the epilogue below is unreachable defence.
+    fn emit_prim_sys_exit(&mut self) -> Result<(), EmitError> {
+        self.comment("__ml8_sys_exit() — restore entry SPs, SYS KExit (non-returning)");
+        // Param cell: unit@1 (the caller pushes it; KExit never returns,
+        // but the frame discipline keeps the defensive epilogue honest).
+        self.begin_routine("__ml8_sys_exit", 0, 1, false);
+        self.il(5, "\tjal\tml8_exit");
+        self.end_routine();
         Ok(())
     }
 
@@ -1271,23 +1689,52 @@ impl<'p> Emitter<'p> {
     /// ordering (iterative; on a common prefix the shorter string is lesser).
     fn emit_ordstr(&mut self) -> Result<(), EmitError> {
         self.comment("ml8_ordstr(pa, pb) -> i8 — unsigned-byte lexicographic order (−1/0/1)");
-        // Locals: i@1, n@2; params pa@3, pb@4.
-        self.begin_routine("ml8_ordstr", 2, 2, false);
+        // Locals: i@1, n@2, la@3, lb@4; params pa@5, pb@6.
+        self.begin_routine("ml8_ordstr", 4, 2, false);
         let pa = self.rparam(0);
         let pb = self.rparam(1);
-        // n = min(la, lb): la → FT; lb → BC; compare; the min lands in slot 2.
+        // n = min(la, lb). BOTH hazards the old shape carried are gone here
+        // (M5 review C-2, root-caused): (1) the general-pair borrow load
+        // (`load_word_ft`: `exg ft,bc` + stepped loads) CLOBBERS BC — the old
+        // shape staged BC = la and then re-loaded lb through the borrow, so
+        // `cmp ft,bc` compared lb against a stale block pointer (>= $4000):
+        // the compare ALWAYS borrowed, j/ltu was taken on every input, and
+        // every common-prefix finish returned +1 (compare(x,x) = +1!). The
+        // lengths now ride slots la@3/lb@4 and BC is staged from la with
+        // T-only writes AFTER lb is parked, with FT = lb loaded last via
+        // pick/ld-ft (which never touch BC). (2) `cmp` writes its flags into
+        // F — the high half of FT — so the l_b_lt path reloads lb from its
+        // slot before storing it as n (the old shape parked
+        // (flags<<8)|lb_lo, corrupting every lb < la min).
         self.load_at_off(pa, 4); // FT = la
-        self.il(1, "\tld\tbc,ft"); // BC = la
+        self.store_ft_slot(3); // la@3
         self.load_at_off(pb, 4); // FT = lb
-        self.il(1, "\tcmp\tft,bc"); // flags[lb − la]
-        // lb < la → n = lb (already in FT); else n = la (BC).
+        self.store_ft_slot(4); // lb@4
+        // BC = la (DE→T dance; the T writes clobber FT's low byte — dead here).
+        // D/E hold la's HIGH/LOW byte; B/C are BC's HIGH/LOW — high goes to B,
+        // low to C (swapping the pair would multiply la by 256 and make every
+        // compare borrow: M5 review C-2, caught by the line-faithful sim).
+        self.il(2, "\tpick\tde,3");
+        self.il(1, "\tld\tt,d");
+        self.il(1, "\tld\tb,t");
+        self.il(1, "\tld\tt,e");
+        self.il(1, "\tld\tc,t");
+        // FT = lb — pick/ld-ft leave BC untouched.
+        self.il(2, "\tpick\tde,4");
+        self.il(1, "\tld\tft,de");
+        self.il(1, "\tcmp\tft,bc"); // flags[lb − la] — a true length compare
+        // lb < la → n = lb; else n = la.
         let l_b_lt = self.fresh();
         self.jump(Jump::Jcc("ltu".into(), l_b_lt.clone()));
-        self.il(1, "\tld\tft,bc"); // n = la
+        self.il(1, "\tld\tft,bc"); // n = la (BC still holds la — cmp writes F only)
         self.store_ft_slot(2);
         let l_have_n = self.fresh();
         self.jump(Jump::J(l_have_n.clone()));
-        self.label(l_b_lt); // FT = lb already
+        self.label(l_b_lt);
+        // The CMP left its flags in F, not lb's high byte: reload lb from
+        // its slot before storing (FT here is (flags<<8)|lb_lo).
+        self.il(2, "\tpick\tde,4");
+        self.il(1, "\tld\tft,de"); // FT = lb, fresh
         self.store_ft_slot(2);
         self.label(l_have_n);
         // i = 0.
@@ -1344,11 +1791,19 @@ impl<'p> Emitter<'p> {
         self.il(2, "\tadd\tft,1");
         self.store_ft_slot(1);
         self.jump(Jump::J(l_loop.clone()));
-        // Common prefix: the shorter string is lesser.
+        // Common prefix: the shorter string is lesser. la@3/lb@4 still hold
+        // the lengths (the byte loop only wrote slot 1 and read slot 2), so
+        // stage them with the same BC-safe shape as the min computation — the
+        // old shape re-loaded through the BC-clobbering borrow and compared
+        // lb against a pointer (M5 review C-2).
         self.label(l_final);
-        self.load_at_off(pa, 4); // FT = la
-        self.il(1, "\tld\tbc,ft"); // BC = la
-        self.load_at_off(pb, 4); // FT = lb
+        self.il(2, "\tpick\tde,3");
+        self.il(1, "\tld\tt,d");
+        self.il(1, "\tld\tb,t");
+        self.il(1, "\tld\tt,e");
+        self.il(1, "\tld\tc,t"); // BC = la (high→B, low→C)
+        self.il(2, "\tpick\tde,4");
+        self.il(1, "\tld\tft,de"); // FT = lb
         self.il(1, "\tcmp\tft,bc"); // flags[lb − la]
         let l_fin_less = self.fresh();
         let l_fin_gt = self.fresh();
@@ -1481,28 +1936,29 @@ impl<'p> Emitter<'p> {
     }
 
     /// ml8_mul32(a, b) -> ladder — the wrapping 32-bit product, composed from
-    /// 16-bit partial products: a*b ≡ (a_l*b_l) + ((a_l*b_h + a_h*b_l) << 16).
+    /// 16-bit partial products: mod 2^32, a*b = (a_l*b_l) + ((a_l*b_h +
+    /// a_h*b_l) << 16). The cross-term sum q therefore lands ENTIRELY in the
+    /// high word: res_lo = p_lo (no add, no carry) and res_hi = p_hi + q,
+    /// both wrapping 16-bit.
     fn emit_mul32(&mut self) -> Result<(), EmitError> {
         self.comment("ml8_mul32(a32, b32) -> ladder — wrapping 32-bit product (partial-product composition)");
-        // Locals: p_lo@1, p_hi@2, q1@3, q2@4, q@5, rlo@6, rhi@7;
+        // Locals: p_hi@1, p_lo@2, q1@3, q2@4, q@5, res_hi@7 (@6 unused);
         // params a_m@8, a_l@9, b_m@10, b_l@11. Calls helpers → saves HL.
         self.begin_routine("ml8_mul32", 7, 4, true);
         let a_m = self.rparam(0);
         let a_l = self.rparam(1);
         let b_m = self.rparam(2);
         let b_l = self.rparam(3);
-        // p = a_l * b_l (wide).
+        // p = a_l * b_l (wide): MSW → p_hi@1, LSW → p_lo@2.
         self.rcall("ml8_mul16w", &[(a_l, 1), (b_l, 1)]);
-        self.consume_ladder(1); // p_hi@... wait — consume_ladder(d) puts MSW@d, LSW@d+1
-        // The pair layout above: p_hi@1 would collide with p_lo... use explicit:
-        // (consume_ladder(1): MSW→1, LSW→2 — that is p_hi@1, p_lo@2 — adjust uses.)
+        self.consume_ladder(1); // consume_ladder(d): MSW→d, LSW→d+1
         // q1 = a_l * b_h (low 16).
         self.rcall("ml8_mul16", &[(a_l, 1), (b_m, 1)]);
         self.store_ft_slot(3);
         // q2 = a_h * b_l (low 16).
         self.rcall("ml8_mul16", &[(a_m, 1), (b_l, 1)]);
         self.store_ft_slot(4);
-        // q = q1 + q2 (wraps).
+        // q = q1 + q2 (wraps) — the cross term, at weight 2^16.
         self.il(2, "\tpick\tde,4");
         self.il(1, "\tld\tft,de");
         self.il(1, "\tld\tbc,ft");
@@ -1510,29 +1966,21 @@ impl<'p> Emitter<'p> {
         self.il(1, "\tld\tft,de");
         self.il(2, "\tadd\tft,bc");
         self.store_ft_slot(5);
-        // res_lo = p_lo + q; carry = (res_lo <u p_lo).
+        // res_hi = p_hi + q (wrapping 16-bit). The low word is p_lo ALONE:
+        // the cross terms enter only at weight 2^16, so there is no low-word
+        // add and no carry to propagate (the old shape added q into p_lo and
+        // carried — every product with a nonzero cross term lost its high
+        // half: 1 * 65536 yielded 1, a 70,000-byte file's Length decoded as
+        // 4,465 through File._read32).
         self.il(2, "\tpick\tde,5");
         self.il(1, "\tld\tft,de");
         self.il(1, "\tld\tbc,ft"); // BC = q
-        self.il(2, "\tpick\tde,2");
-        self.il(1, "\tld\tft,de"); // FT = p_lo
-        self.il(2, "\tadd\tft,bc");
-        self.store_ft_slot(6); // res_lo
-        self.il(1, "\tcmp\tft,bc"); // carry = (res_lo <u p_lo)
-        let l_nc = self.fresh();
-        self.il(2, "\tld\tt,$00");
-        self.jump(Jump::Jcc("geu".into(), l_nc.clone()));
-        self.il(2, "\tld\tt,$01");
-        self.label(l_nc);
-        self.il(2, "\tld\tb,$00");
-        self.il(1, "\tld\tc,t");
-        // res_hi = p_hi + carry.
         self.il(2, "\tpick\tde,1");
-        self.il(1, "\tld\tft,de");
+        self.il(1, "\tld\tft,de"); // FT = p_hi
         self.il(2, "\tadd\tft,bc");
-        self.store_ft_slot(7);
-        // Ladder: MSW = res_hi@7, LSW = res_lo@6.
-        self.build_ladder(7, 6);
+        self.store_ft_slot(7); // res_hi
+        // Ladder: MSW = res_hi@7, LSW = p_lo@2.
+        self.build_ladder(7, 2);
         self.end_routine();
         Ok(())
     }
@@ -1710,6 +2158,10 @@ impl<'p> Emitter<'p> {
         self.jump(Jump::Jcc("eq".into(), l_z.clone()));
         self.il(2, "\tld\tt,$01");
         self.label(l_z);
+        // F-as-data hygiene: CMP left its flags in F and store_ft_slot parks
+        // the whole FT word — clear F so the slot holds exactly 0/1 (the
+        // readers take the low byte, but the slot must not carry flag bits).
+        self.il(2, "\tld\tf,$00");
         self.store_ft_slot(dst);
     }
 
@@ -1828,6 +2280,11 @@ impl<'p> Emitter<'p> {
         self.jump(Jump::Jcc("geu".into(), l_nc.clone()));
         self.il(2, "\tld\tt,$01");
         self.label(l_nc);
+        // F-as-data hygiene (the same rule as the bit-extraction store
+        // above): CMP left its flags in F and store_ft_slot parks the whole
+        // FT word — without clearing, the "borrow" would store as 0x02xx.
+        // Only the low byte is read back, but the slot stays clean.
+        self.il(2, "\tld\tf,$00");
         self.store_ft_slot(6); // bs = borrow (low byte)
         // r_l -= b_l.
         self.il(2, "\tpick\tde,10");
@@ -1837,20 +2294,33 @@ impl<'p> Emitter<'p> {
         self.il(1, "\tld\tft,de");
         self.il(2, "\tsub\tft,bc");
         self.store_ft_slot(5);
-        // r_m = r_m − b_m − borrow.
-        self.il(2, "\tpick\tde,9");
+        // r_m' = r_m − b_m − borrow, folded as r_m − (b_m + borrow): mod
+        // 2^16 the two are identical even when b_m + borrow wraps. The fold
+        // exists because the naive shape — sub ft,bc, then load the borrow
+        // into T, CMP it, conditionally sub ft,1, store — CORRUPTS the
+        // result: `ld t,e` overwrites FT's low byte and CMP writes F, so
+        // the parked word becomes (flags:borrow) instead of the remainder.
+        // M5 escalation (found by the stdlib Print/File decimal smoke):
+        // every subtraction corrupted r_m; a quotient stayed right only
+        // while no later iteration compared the corrupted word — 65536/65535
+        // subtracts on the final iteration (the M4 witness) but 42/10
+        // subtracts at iteration 30 of 32, and the corrupted r_m forced
+        // spurious subtractions at 31/32 (q came out 7, hardware-stepped).
+        // The fixed shape has no CMP/TST/branch between `sub ft,bc` and the
+        // store, and neither ADD nor SUB touches F — the parked word is
+        // exact. (umod32 shares this core; sdiv32/smod32 ride udiv32.)
+        self.il(2, "\tpick\tde,6"); // bs word
         self.il(1, "\tld\tft,de");
-        self.il(1, "\tld\tbc,ft");
-        self.il(2, "\tpick\tde,4");
-        self.il(1, "\tld\tft,de");
-        self.il(2, "\tsub\tft,bc");
-        self.il(2, "\tpick\tde,6");
         self.il(1, "\tld\tt,e"); // T = borrow
-        self.il(2, "\tcmp\tt,$00");
-        let l_nobs = self.fresh();
-        self.jump(Jump::Jcc("eq".into(), l_nobs.clone()));
-        self.il(2, "\tsub\tft,1");
-        self.label(l_nobs);
+        self.il(2, "\tld\tf,$00"); // clear F before moving the word
+        self.il(1, "\tld\tbc,ft"); // BC = borrow
+        self.il(2, "\tpick\tde,9"); // b_m
+        self.il(1, "\tld\tft,de");
+        self.il(2, "\tadd\tft,bc"); // FT = b_m + borrow (mod 2^16)
+        self.il(1, "\tld\tbc,ft");
+        self.il(2, "\tpick\tde,4"); // r_m
+        self.il(1, "\tld\tft,de");
+        self.il(2, "\tsub\tft,bc"); // FT = r_m − (b_m + borrow) — exact
         self.store_ft_slot(4);
         // q = (q << 1) | 1 — the pair shift carries the LSW's bit15 into
         // the MSW (the old hand-rolled two-word shift dropped that carry,
@@ -1939,6 +2409,8 @@ impl<'p> Emitter<'p> {
         self.jump(Jump::Jcc("geu".into(), l_nc.clone()));
         self.il(2, "\tld\tt,$01");
         self.label(l_nc);
+        // F-as-data hygiene: CMP left flags in F; the slot holds exactly 0/1.
+        self.il(2, "\tld\tf,$00");
         self.store_ft_slot(5); // bs
         // r_l = a_l − p_l.
         self.il(2, "\tpick\tde,4");
@@ -1948,21 +2420,31 @@ impl<'p> Emitter<'p> {
         self.il(1, "\tld\tft,de");
         self.il(2, "\tsub\tft,bc");
         self.store_ft_slot(6);
-        // r_m = a_m − p_m − borrow.
-        self.il(2, format!("\tpick\tde,{}", b_m));
+        // r_m = a_m − p_m − borrow, folded as a_m − (p_m + borrow): mod 2^16
+        // the two are identical even when p_m + borrow wraps. Two defects
+        // fixed together (M5 escalation, hardware-stepped on 123 mod 10):
+        // (1) the operand was b_m — the DIVISOR's MSW — it must be p_m
+        // (slot 3), the product's MSW; compute's 65536 mod 65535 masked it
+        // because both words were zero there. (2) the naive shape — sub
+        // ft,bc, then `ld t,e` (borrow read), CMP it, conditional sub ft,1,
+        // store — clobbers FT's low byte (the borrow read) and F (the CMP)
+        // before the store, parking (flags:borrow) into rm instead of the
+        // remainder: the same defect class as udiv32's K12 path. The fixed
+        // shape has no CMP/TST/branch between `sub ft,bc` and the store,
+        // and neither ADD nor SUB touches F.
+        self.il(2, "\tpick\tde,5"); // bs word
         self.il(1, "\tld\tft,de");
+        self.il(1, "\tld\tt,e"); // T = borrow
+        self.il(2, "\tld\tf,$00"); // clear F before moving the word
+        self.il(1, "\tld\tbc,ft"); // BC = borrow
+        self.il(2, "\tpick\tde,3"); // p_m — the product's MSW
+        self.il(1, "\tld\tft,de");
+        self.il(2, "\tadd\tft,bc"); // FT = p_m + borrow (mod 2^16)
         self.il(1, "\tld\tbc,ft");
         self.il(2, format!("\tpick\tde,{}", a_m));
         self.il(1, "\tld\tft,de");
-        self.il(2, "\tsub\tft,bc");
-        self.il(2, "\tpick\tde,5");
-        self.il(1, "\tld\tt,e");
-        self.il(2, "\tcmp\tt,$00");
-        let l_nobs = self.fresh();
-        self.jump(Jump::Jcc("eq".into(), l_nobs.clone()));
-        self.il(2, "\tsub\tft,1");
-        self.label(l_nobs);
-        self.store_ft_slot(7);
+        self.il(2, "\tsub\tft,bc"); // FT = a_m − (p_m + borrow) — exact
+        self.store_ft_slot(7); // rm
         self.build_ladder(7, 6);
         self.end_routine();
         Ok(())
@@ -1980,6 +2462,8 @@ impl<'p> Emitter<'p> {
         self.jump(Jump::Jcc("eq".into(), l_z.clone()));
         self.il(2, "\tld\tt,$01");
         self.label(l_z);
+        // F-as-data hygiene (see emit_sign_bit): the slot holds exactly 0/1.
+        self.il(2, "\tld\tf,$00");
         self.store_ft_slot(dst);
     }
 

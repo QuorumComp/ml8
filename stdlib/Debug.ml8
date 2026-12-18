@@ -1,0 +1,15 @@
+(* Debug.ml8 — UART output via KDebugCharacterOut (abstract syscall 6,
+   §3.4): the trap/evidence channel (the screen is NOT the UART channel;
+   `-u <scratch>` emulator capture sees these characters). *)
+
+let char (c : char) =
+    let _r = raw.syscall 6 (u8_to_u16 (char_to_u8 c)) 0 0 in
+    ()
+
+let rec _emit_str (s : string) (i : u16) (n : u16) =
+    if i < n then
+        (char (u8_to_char (__ml8_string_get_byte s i)); _emit_str s (i + 1) n)
+    else
+        ()
+
+let string (s : string) = _emit_str s 0 (String.length s)

@@ -302,12 +302,14 @@ pub fn emit_program(prog: &CoreProgram, heap_size: u32) -> Result<String, EmitEr
     })
 }
 
-/// The full pipeline from source text: parse → typecheck → Core → emit.
+/// The full pipeline from source text: parse → typecheck (M5 combined path:
+/// the embedded stdlib loads first and its members resolve to real compiled
+/// definitions — [`crate::infer::typecheck_combined`]) → Core → emit.
 /// Errors carry spans for positioned diagnostics.
 pub fn compile_source(src: &str, heap_size: u32) -> Result<String, EmitError> {
     let decls = crate::parse_program(src)
         .map_err(|e| EmitError::new(Span::at(e.offset()), format!("frontend error: {e:?}")))?;
-    let typed = crate::infer::typecheck_program(&decls)
+    let typed = crate::infer::typecheck_combined(&decls, true)
         .map_err(|e| EmitError::new(e.span, format!("typecheck: {}", e.msg)))?;
     let core = crate::compile_to_core(&typed)?;
     emit_program(&core, heap_size)
@@ -355,6 +357,10 @@ pub(crate) struct Needs {
     pub cl_codes_seen: HashSet<FnId>,
     /// `raw` members referenced.
     pub raw: HashSet<&'static str>,
+    /// M5 internal primitives referenced (`__ml8_*` — hand-written runtime
+    /// routines emitted under their own names; first-encounter order).
+    pub primitives: Vec<String>,
+    pub primitive_seen: HashSet<String>,
     /// Conversion endpoints referenced as values (`ml8_builtin_{name}`).
     pub convs: Vec<(CoreScalar, CoreScalar)>,
     pub conv_seen: HashSet<(CoreScalar, CoreScalar)>,
@@ -373,8 +379,10 @@ pub(crate) struct Needs {
     /// Statics to emit (referenced).
     pub statics: Vec<StaticId>,
     pub static_seen: HashSet<StaticId>,
-    /// Labels to IMPORT (extern target symbols + non-raw namespace members
-    /// the M5-compiled stdlib will provide).
+    /// Labels to IMPORT (extern target symbols; a namespace member the
+    /// standalone builtin path leaves to an external object — the M5
+    /// combined path compiles the stdlib in-program, so its members are
+    /// ordinary function instances and never import).
     pub imports: Vec<String>,
     pub import_seen: HashSet<String>,
 }
@@ -538,9 +546,18 @@ impl<'p> Emitter<'p> {
     }
 
     /// Runtime-need collection for a builtin reference (raw members,
-    /// conversions, M5 namespace imports).
+    /// M5 primitives, conversions, standalone-path namespace imports).
     fn collect_builtin_needs(&mut self, bid: BuiltinId) {
         let b = self.builtin_at(bid);
+        if b.primitive {
+            // M5: a reserved `__ml8_*` primitive — the runtime phase emits
+            // the hand-written routine under the label (its own name).
+            let label = b.label.clone();
+            if self.needs.primitive_seen.insert(label.clone()) {
+                self.needs.primitives.push(label);
+            }
+            return;
+        }
         match (b.ns.as_deref(), b.member.as_deref(), &b.conv) {
             (Some("raw"), Some(m), None) => match m {
                 "peek8" => {
@@ -564,9 +581,12 @@ impl<'p> Emitter<'p> {
                 }
             }
             (Some(_), Some(_), None) => {
-                // A namespace member the M5-compiled stdlib provides: the call
-                // references its label; import it so the link resolves once
-                // the stdlib object exists.
+                // A namespace member with no compiled definition behind it
+                // (only reachable from the standalone builtin path — the M5
+                // combined path compiles every member in-program, so its
+                // references are ordinary function instances). The call
+                // references the label; import it so the link resolves once
+                // an external object provides it.
                 let label = b.label.clone();
                 if self.needs.import_seen.insert(label.clone()) {
                     self.needs.imports.push(label);

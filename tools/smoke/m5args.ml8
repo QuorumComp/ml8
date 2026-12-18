@@ -1,0 +1,10 @@
+let show_first (o : option string) =
+    match o with
+    | Some s -> Print.string s
+    | None -> Print.string "NONE"
+
+let main = fun () ->
+    let a = Sys.args () in
+    (Print.u16 (List.length a);
+     Print.newline ();
+     show_first (List.nth a 0))

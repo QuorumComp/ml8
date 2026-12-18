@@ -1,0 +1,8 @@
+(* F-3 investigation probe — M5 acceptance record (IMPLEMENTATION-PLAN.md, M5
+   section; the "q1 single-tail poison" element of the Reviewer's
+   characterization). NOT part of any harness — run manually via dbg_run.py. *)
+(* q1: tail x1 then NON-tail x1 — does ONE tail consumption poison the heap? *)
+let cntT r = match r with | Ok l -> List.length l | Error e -> 65535
+let cntN r = match r with | Ok l -> let z = List.length l in z | Error e -> 65535
+let main = fun () ->
+    (Print.u16 (cntT (Dir.list "./")); Print.char ' '; Print.u16 (cntN (Dir.list "./")))

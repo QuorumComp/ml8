@@ -1,0 +1,17 @@
+(* F-3 investigation probe — M5 acceptance record (IMPLEMENTATION-PLAN.md, M5
+   section; an "e1–e3 control" of the Reviewer's characterization). NOT part
+   of any harness — run manually via dbg_run.py (see README.md). *)
+(* e1: kernel-free discriminator — Dir-like churn (Bytes.create + String.of_bytes
+   per entry, tuple cons), tail-consumed result x2. If this corrupts, the defect
+   is pure codegen/RC, no syscalls involved. *)
+let count r = match r with | Ok l -> List.length l | Error e -> 65535
+let rec build n acc =
+    if n = 0 then acc
+    else
+        let tmp = Bytes.create 5 in
+        let s = String.of_bytes tmp in
+        build (n - 1) ((s, (7 : u32), true) :: acc)
+let main = fun () ->
+    (Print.u16 (count (Ok (build 41 [])));
+     Print.char ' ';
+     Print.u16 (count (Ok (build 41 []))))

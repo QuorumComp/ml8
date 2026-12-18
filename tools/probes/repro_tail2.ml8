@@ -1,0 +1,12 @@
+(* F-3 investigation probe — M5 acceptance record (IMPLEMENTATION-PLAN.md, M5
+   section). NOT part of any harness (cargo test / tools/smoke.py): known-
+   defect repro. Run manually via tools/dbg_run.py (see probes/README.md). *)
+(* repro: tail-consumer x2 Dir.list — the NEW residual defect shape *)
+let count (r : result (list (string * u32 * bool)) sys_error) =
+    match r with
+    | Ok l -> List.length l
+    | Error e -> 65535
+let main = fun () ->
+    (Print.u16 (count (Dir.list "./"));
+     Print.char ' ';
+     Print.u16 (count (Dir.list "./")))
