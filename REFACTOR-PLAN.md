@@ -1,7 +1,17 @@
 # REFACTOR PLAN — ml8 structural/code-health campaign
 
-**Status:** Stage A implemented (plan + F1 pin/policy + Batch 0 + Batch 1) and accepted by the independent Reviewer; Reviewer record items folded; local commit inside `ml8`.
+**Status:** Stage A (plan + F1 pin/policy + Batch 0 + Batch 1) and Batch 2 (emit/runtime split) are implemented, accepted by the independent Reviewer on 2026-12-19, and committed inside `ml8`. Remaining sequencing per the batch-order table below: C (Batch 3, mono split) next, then D, E, F, G; each batch starts only after the previous one has Reviewer sign-off and its commit.
 **Baseline:** ml8 `90fac6a` (tree clean at assignment); v1 acceptance record remains in `IMPLEMENTATION-PLAN.md`.
+
+| Stage | Batch | State (2026-12-19) |
+|---|---|---|
+| A | Plan + F1 + Batch 0 + Batch 1 | done — Reviewer-accepted, committed |
+| B | Batch 2 — emit/runtime split | done — Reviewer-accepted, committed |
+| C | Batch 3 — mono split | next |
+| D | Batch 4 — infer split | pending |
+| E | Batch 5 — closure + rc splits | pending |
+| F | Batch 6 — unify + types splits | pending |
+| G | Batch F2 — Clippy cleanup + lint gate | pending |
 **Authority:** this file stages the refactor campaign only. `DESIGN-BRIEF.md` remains the language/ABI contract and `IMPLEMENTATION-PLAN.md` remains the milestone record.
 
 ## Goal and non-negotiables
