@@ -327,7 +327,7 @@ fn heap_size_flag_effect() {
     let a = emit_ok(src);
     assert!(a.contains("ML8_HEAP_SIZE\tEQU\t32768"));
     // The limit arithmetic carries the configured size (add ft,#$1000 for 4096).
-    let decls = ml8::parse_program(&src).unwrap();
+    let decls = ml8::parse_program(src).unwrap();
     let typed = ml8::infer::typecheck_program(&decls).unwrap();
     let core = ml8::compile_to_core(&typed).unwrap();
     let b = emit_program(&core, 4096).unwrap();
@@ -1550,7 +1550,7 @@ fn k11_32bit_shift_count_pair_parking_and_lsw_arg() {
     // The neighbour slot above the pair must not be the parking target.
     // (Imm32 to_slot writes dst/dst+1 only — a 1-cell allocation would have
     // stomped dst+1's neighbour.)
-    assert!(slo + 1 <= 127);
+    assert!(slo < 127);
 }
 
 // -- K12: udiv32 propagates the LSW borrow into the MSW subtract -------------
@@ -2061,7 +2061,7 @@ let main = fun () -> let _z = mark 81 in ()
         .count() as u16;
     assert!(p >= 1, "mark's prologue must push its local cells");
     let first_pick = idx_after(region, "pick\tde,", p as usize, "first body pick");
-    let line = line_at(&region, first_pick);
+    let line = line_at(region, first_pick);
     let got: u16 = line
         .trim()
         .strip_prefix("pick\tde,")
@@ -2541,9 +2541,7 @@ fn lint_ft_clobbers(asm: &str) -> Vec<String> {
             kind = Lk::FtRw;
         } else if m == "push" && op1 == "ft" {
             kind = Lk::ParkFt;
-        } else if m == "pop" && op1 == "ft" {
-            kind = Lk::FtWrite;
-        } else if m == "pick" && op1.starts_with("ft") {
+        } else if (m == "pop" && op1 == "ft") || (m == "pick" && op1.starts_with("ft")) {
             kind = Lk::FtWrite;
         } else if m == "stow" && op1.starts_with("ft") {
             kind = Lk::FtRead;
@@ -3394,7 +3392,7 @@ fn m52_r3_dir_list_buffers_are_released_not_orphaned() {
     assert!(rel >= 3, "the region-tail releases stand (pb, db, path...) — got {rel}");
     // Pre-fix discriminator: the captured pre-fix staging put the retain
     // five lines above the call — inside the same 8-line window.
-    let pre_window = vec![
+    let pre_window = [
         "jal\tml8_retain".to_string(),
         "pick\tde,25".to_string(),
         "stow\tde,26".to_string(),
@@ -3432,7 +3430,7 @@ fn m52_r4_fresh_arg_temp_outlives_the_body() {
     // The pre-fix discriminator: the move-evaporated shape has NO release at
     // all (the block leaked instead of being freed early) — the ordering
     // check cannot pass on it.
-    let pre_fix = vec![
+    let pre_fix = [
         "pick\tde,1".to_string(),
         "stow\tde,5".to_string(),
         "pick\tde,5".to_string(),

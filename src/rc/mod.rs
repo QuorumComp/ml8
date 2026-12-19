@@ -55,7 +55,7 @@
 //!   interleave inside one expression's evaluation). Closures reference
 //!   globals by address — only locals are captured.
 //! - **Closure captures** are retained (or moved) at construction by the same
-//!   own-position rules; the record's [`DtorPlan::Closure`] releases the
+//!   own-position rules; the record's [`crate::core::DtorPlan::Closure`] releases the
 //!   pointer captures — their single release point.
 //! - **Indirect calls**: the hidden env cell transfers an owned reference per
 //!   the closure ABI (the callee owns it and releases it at its exit or
@@ -64,10 +64,10 @@
 //!   (`Let { t, Retain(env), … }`) so the retain lands before any
 //!   interleaved release.
 //! - **Tail calls** get the pre-jump protocol (below).
-//! - **Plans** filled into [`RcTables`]: per-ADT-instance and per-closure
+//! - **Plans** filled into [`crate::core::RcTables`]: per-ADT-instance and per-closure
 //!   destructor plans, the string/bytes/file leaf destructors, one equality
 //!   plan per `Eq` node, and the per-interned-type [`needs_rc`] verdicts.
-//! - The per-function [`CoreFnAbi`] numbers are **refreshed** (the pass may
+//! - The per-function [`crate::core::CoreFnAbi`] numbers are **refreshed** (the pass may
 //!   add let temps; it adds no calls, so `saves_hl`/`max_out_args` recompute
 //!   identically).
 //!
@@ -77,12 +77,12 @@
 //! `rc` (a no-op while `rc == 0` — static data); when it reaches zero the
 //! dead block is threaded onto the **global worklist using the dead block's
 //! `rc` field as the next pointer**, and the drain loop runs iteratively: for
-//! each block, its type's [`DtorPlan`] releases the block's child pointer
+//! each block, its type's [`crate::core::DtorPlan`] releases the block's child pointer
 //! fields (each child via `release` — children land on the worklist too),
 //! then the block itself is returned to the allocator. Nothing ever recurses
 //! over data depth: a 1000-node list frees in one O(n) drain, and list
 //! destructor plans use the **single-spine loop** optimisation
-//! ([`DtorPlan::SpineLoop`]) to avoid the worklist traffic entirely. The
+//! ([`crate::core::DtorPlan::SpineLoop`]) to avoid the worklist traffic entirely. The
 //! allocator and the worklist are non-reentrant — safe under the balanced
 //! kernel ISR assumption (§3.3/§7).
 //!
@@ -180,7 +180,7 @@ fn adt_is_immediate(def: &AdtDef) -> bool {
 }
 
 /// The structural equality plan of a concrete type (pure; also recorded per
-/// Eq node in [`RcTables::eq_plans`]). See [`EqPlan`] — recursion is
+/// Eq node in [`crate::core::RcTables::eq_plans`]). See [`EqPlan`] — recursion is
 /// type-directed (bounded by the static type shape); list spines iterate;
 /// self/mutually-recursive ADT shapes terminate through [`EqPlan::Recursive`]
 /// (M4 emits one equality routine per such instance).
@@ -254,7 +254,7 @@ pub fn eq_plan_of(ty: &CoreType, prog: &CoreProgram) -> Result<EqPlan, CoreError
 /// The first error wins (the pipeline's report-first-error policy). Runs on a
 /// scoped 32 MiB worker; deep constructor chains transform iteratively and
 /// the Core-depth guard ([`crate::core::CORE_DEPTH_LIMIT`]) plus the layout
-/// ceiling check ([`crate::core::check_layout_ceilings`]) reject over-deep /
+/// ceiling check (`crate::core::check_layout_ceilings`) reject over-deep /
 /// over-wide input with clean diagnostics (module docs, "Stack discipline").
 pub fn rc_pass(prog: CoreProgram) -> Result<CoreProgram, CoreError> {
     crate::on_worker("RC", move || rc_inner(prog))

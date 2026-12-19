@@ -19,8 +19,9 @@
 //!   bindings strictly in source order and never reorders them**; the Let
 //!   chain *is* the evaluation order.
 //! - Mutable-global reads are deliberately NON-atomic: they are temped in
-//!   operand lists, so a read can never slide past a store (an [`Assign`])
-//!   that an earlier lowering pass may have temped.
+//!   operand lists, so a read can never slide past a store (an
+//!   [`Assign`](crate::core::CoreExpr::Assign)) that an earlier lowering pass
+//!   may have temped.
 //! - [`CoreExpr::Sequence`], [`CoreExpr::If`], [`CoreExpr::ShortCircuit`] and
 //!   [`CoreExpr::Match`] are control-flow nodes: their sub-expressions are
 //!   evaluated by the node itself, in the written order. `ShortCircuit`
@@ -465,7 +466,7 @@ pub(crate) fn esc(name: &str) -> String {
 
 /// Peel a concrete function type into its argument types and result. The
 /// `what` text names the offending value in the internal-invariant message.
-pub fn peel_arrow(ty: &CoreType, span: Span, what: &str) -> Result<(Vec<CoreType>, CoreType), CoreError> {
+pub(crate) fn peel_arrow(ty: &CoreType, span: Span, what: &str) -> Result<(Vec<CoreType>, CoreType), CoreError> {
     let mut args = vec![];
     let mut cur = ty.clone();
     while let CoreType::Fun(f) = &cur {
@@ -482,7 +483,7 @@ pub fn peel_arrow(ty: &CoreType, span: Span, what: &str) -> Result<(Vec<CoreType
 /// ids start after them). This table is the single source of that ordering:
 /// the mono interner seeds from it and [`TypeIndex::id_of`] resolves against
 /// it, so primitive identity cannot drift between passes.
-pub fn primitive_types() -> [CoreType; 12] {
+pub(crate) fn primitive_types() -> [CoreType; 12] {
     [
         CoreType::Int(IntTy::I8),
         CoreType::Int(IntTy::I16),
@@ -500,7 +501,7 @@ pub fn primitive_types() -> [CoreType; 12] {
 }
 
 /// The fixed interned id of a primitive type, or `None` for shaped types.
-pub fn primitive_id(ty: &CoreType) -> Option<TypeId> {
+pub(crate) fn primitive_id(ty: &CoreType) -> Option<TypeId> {
     primitive_types()
         .into_iter()
         .position(|candidate| same_primitive(&candidate, ty))
@@ -636,7 +637,7 @@ fn spend(s: &str, b: &mut i64) -> String {
 /// Structural-node pointer for visited-set caching (mirrors
 /// [`crate::types::UType::node_ptr`]). Shared by Core's share-aware walks and
 /// the mono interner so both use the same structural identity key.
-pub fn type_node_ptr(ty: &CoreType) -> Option<usize> {
+pub(crate) fn type_node_ptr(ty: &CoreType) -> Option<usize> {
     match ty {
         CoreType::Adt(_, args) => Some(Arc::as_ptr(args) as *const u8 as usize),
         CoreType::Tuple(items) => Some(Arc::as_ptr(items) as *const u8 as usize),
@@ -987,11 +988,7 @@ pub(crate) fn check_core_depth(root: &CoreExpr, what: &str) -> Result<(), CoreEr
 pub(crate) fn ctor_chain_spine(e: &CoreExpr) -> Option<Vec<(&CoreExpr, usize)>> {
     let mut levels: Vec<(&CoreExpr, usize)> = vec![];
     let mut cur = e;
-    loop {
-        let fields = match cur {
-            CoreExpr::CtorConstruct { fields, .. } => fields,
-            _ => break,
-        };
+    while let CoreExpr::CtorConstruct { fields, .. } = cur {
         match fields.iter().rposition(|f| matches!(f, CoreExpr::CtorConstruct { .. })) {
             Some(pos) => {
                 levels.push((cur, pos));
@@ -1315,7 +1312,7 @@ pub enum CoreExpr {
         ty: CoreType,
         span: Span,
     },
-    /// Reference to static string data ([`CoreStatic::Str`], `rc = 0`).
+    /// Reference to static string data ([`CoreStaticData::Str`], `rc = 0`).
     Str {
         static_id: StaticId,
         ty: CoreType,

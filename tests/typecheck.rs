@@ -1112,7 +1112,7 @@ fn cli_type_error_exits_1_with_position() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     // `path:line:col:` positioned diagnostic.
     assert!(stderr.contains("mixed_widths.ml8:1:"), "{stderr}");
-    assert!(stderr.is_empty() == false);
+    assert!(!stderr.is_empty());
 }
 
 #[test]

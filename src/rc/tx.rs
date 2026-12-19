@@ -672,6 +672,12 @@ impl RcCtx {
     /// The address a non-consuming call returns is a BORROW: the caller must
     /// keep the buffer alive while using it past the binding's scope (brief
     /// §3.4 — the runtime cannot check this; `raw` is the unchecked boundary).
+    // Deliberate: the fire path rebuilds the source Let node from its
+    // transformed pieces, so every parameter is one distinct piece of that
+    // node (binder identity, value type, body, span) or of the recursion
+    // context (`own`/`exit` drive the region-exit timing), plus the detected
+    // spine; a params struct would only relocate data the Let arm already
+    // holds in scope (M5.2 contract).
     #[allow(clippy::too_many_arguments)]
     fn tx_let_fresh_spine(
         &mut self,
@@ -767,7 +773,7 @@ impl RcCtx {
             ty: ty.clone(),
             span,
         };
-        for ((sl, sn, _sv, ss), vi) in spine.temps.iter().zip(spine_values.into_iter()).rev() {
+        for ((sl, sn, _sv, ss), vi) in spine.temps.iter().zip(spine_values).rev() {
             acc = CoreExpr::Let {
                 local: **sl,
                 name: (*sn).to_string(),
@@ -803,7 +809,7 @@ impl RcCtx {
         // region-tail release and the exclusive-branch bookkeeping. The
         // recursive call sees only temp reads (never fresh again), so this
         // terminates.
-        if self.callee_borrows_args(callee) && args.iter().any(|a| fresh_heap_arg(a)) {
+        if self.callee_borrows_args(callee) && args.iter().any(fresh_heap_arg) {
             let (new_args, hoists) = self.split_fresh_args(args, span);
             let mut acc = CoreExpr::App {
                 callee: callee.clone(),

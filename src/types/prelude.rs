@@ -162,6 +162,10 @@ impl Env {
     }
 }
 
+/// One constructor factory: the builder produces the constructor's scheme
+/// fields from the ADT's own `Arc` (type alias keeps the signature readable).
+type CtorFactory = Box<dyn FnOnce(&Arc<AdtDef>) -> Vec<SchField>>;
+
 /// Build one builtin ADT and register its type constructor + constructors.
 /// Each constructor's field tree is built by a closure receiving the
 /// `Arc<AdtDef>` (so a constructor can reference its own ADT — `::`).
@@ -170,7 +174,7 @@ fn make_builtin_adt(
     ctors: &mut HashMap<String, Arc<CtorInfo>>,
     name: &str,
     tyvars: Vec<String>,
-    ctor_defs: Vec<(String, Box<dyn FnOnce(&Arc<AdtDef>) -> Vec<SchField>>)>,
+    ctor_defs: Vec<(String, CtorFactory)>,
 ) -> Arc<AdtDef> {
     let def = Arc::new(AdtDef {
         name: name.to_string(),

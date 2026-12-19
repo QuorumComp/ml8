@@ -132,7 +132,7 @@ impl<'p> Emitter<'p> {
         }
         let a_cells = acc;
 
-        self.comment(&format!(
+        self.comment(format!(
             "{label}: extern wrapper for `{name}` — internal ABI in, standard RC800 ABI out (the pinned dual-ABI sequence)"
         ));
         self.code.label(label);

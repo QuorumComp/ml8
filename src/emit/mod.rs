@@ -156,7 +156,7 @@
 //! A `Fun`-typed value's static type does not identify its record shape, so
 //! closure records form ONE universal family: the drain reads the record's
 //! `code` field (payload+0) and dispatches through an emitted comparison
-//! chain to the per-code-function [`DtorPlan::Closure`] destructor.
+//! chain to the per-code-function [`crate::core::DtorPlan::Closure`] destructor.
 //!
 //! # Depth/stack strategy (M4 entry condition (b))
 //!
@@ -164,7 +164,7 @@
 //! Core depth. Strategy:
 //!
 //! - every scanning/collection walk is ITERATIVE (explicit stacks; the
-//!   shared [`crate::core::push_children_rev`] discipline) — cons chains
+//!   shared `crate::core::push_children_rev` discipline) — cons chains
 //!   from flat list literals never recurse the Rust stack during collection;
 //! - constructor chains are emitted through an iterative spine walk
 //!   (levels collected first, fields parked top-down, cells built
@@ -207,7 +207,6 @@ mod runtime;
 
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
-use std::ops::{Deref, DerefMut};
 
 use crate::core::{
     AdtInstId, BuiltinId, CoreCallee, CoreEntry, CoreError, CoreExpr, CoreFnShape, CoreProgram,
@@ -317,7 +316,11 @@ pub(crate) struct EqNodeRec {
 /// An insertion-ordered set: `Vec` for first-encounter output order plus a
 /// `HashSet` for O(1) membership. Emission is deterministic only while both
 /// views agree, so every ordered runtime collection goes through this helper
-/// instead of hand-maintaining a pair that can drift.
+/// instead of hand-maintaining a pair that can drift. The backing views are
+/// encapsulated — no `Deref` to the `Vec` — so the set cannot be mutated
+/// (pushed/sorted/cleared) behind the `seen` view's back; the surface is the
+/// explicit `insert`/`get`/`len`/`is_empty`/`iter` plus iteration by clone or
+/// reference.
 #[derive(Clone)]
 pub(crate) struct OrderedSet<T> {
     items: Vec<T>,
@@ -327,6 +330,14 @@ pub(crate) struct OrderedSet<T> {
 impl<T> Default for OrderedSet<T> {
     fn default() -> Self {
         OrderedSet { items: Vec::new(), seen: HashSet::new() }
+    }
+}
+
+impl<T> OrderedSet<T> {
+    /// Borrow the element at `index` in output order (`None` when out of
+    /// bounds) — the explicit read accessor replacing the former `Deref`.
+    fn get(&self, index: usize) -> Option<&T> {
+        self.items.get(index)
     }
 }
 
@@ -352,19 +363,6 @@ impl<T: Clone + Eq + Hash> OrderedSet<T> {
 
     fn iter(&self) -> std::slice::Iter<'_, T> {
         self.items.iter()
-    }
-}
-
-impl<T> Deref for OrderedSet<T> {
-    type Target = Vec<T>;
-    fn deref(&self) -> &Self::Target {
-        &self.items
-    }
-}
-
-impl<T> DerefMut for OrderedSet<T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.items
     }
 }
 
@@ -741,10 +739,8 @@ impl<'p> Emitter<'p> {
         let mut work: Vec<&CoreExpr> = vec![e];
         while let Some(node) = work.pop() {
             match node {
-                CoreExpr::App { callee, .. } => {
-                    if let CoreCallee::Func { func } = callee {
-                        stack.push(Root::Fn(*func));
-                    }
+                CoreExpr::App { callee: CoreCallee::Func { func }, .. } => {
+                    stack.push(Root::Fn(*func));
                 }
                 CoreExpr::ClosureConstruct { code, .. } => {
                     stack.push(Root::Fn(*code));
@@ -767,7 +763,10 @@ impl<'p> Emitter<'p> {
         out.push_str(&self.equ_block());
         out.push('\n');
         if !self.needs.imports.is_empty() {
-            let mut imports = self.needs.imports.clone();
+            // Sorted output order (the set's encounter order is not it); the
+            // collect goes through the explicit `iter` — OrderedSet has no
+            // mutating `Deref` (Low-1: the `seen` view stays authoritative).
+            let mut imports: Vec<String> = self.needs.imports.iter().cloned().collect();
             imports.sort();
             imports.dedup();
             for name in imports {

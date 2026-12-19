@@ -66,15 +66,13 @@ impl Infer {
         // A fresh file-local layer per file (bare names never cross files).
         self.env.set_module_names(HashMap::new());
         self.stdlib_ctx = Some(StdlibCtx { ns: file.ns, source, lines });
-        let mut count = 0usize;
-        for d in &prog {
+        for (count, d) in prog.iter().enumerate() {
             let idx = idx_base + count;
             let td = self
                 .check_decl(idx, d)
                 .map_err(|e| self.retag_stdlib_error(&e))?;
             self.finalize_decl(Some(idx)).map_err(|e| self.retag_stdlib_error(&e))?;
             out.push(td);
-            count += 1;
         }
         self.stdlib_ctx = None;
         Ok(())
@@ -130,10 +128,10 @@ impl Infer {
         // internal `{ns}_{name}` (injective across files; user code cannot
         // redefine it); the bare name goes into the file-local layer, and
         // exported (non-`_`) names also become namespace members.
-        let internal = match &self.stdlib_ctx {
-            Some(ctx) => Some(stdlib::internal_name(ctx.ns, &b.name)),
-            None => None,
-        };
+        let internal = self
+            .stdlib_ctx
+            .as_ref()
+            .map(|ctx| stdlib::internal_name(ctx.ns, &b.name));
         let glob_name = internal.clone().unwrap_or_else(|| b.name.clone());
         self.check_top_name_available(&glob_name, b.name_span)?;
         // Parameters and RHS see a scope clone (parameter binders must not

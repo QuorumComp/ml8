@@ -2362,7 +2362,7 @@ fn m3b_branch_uses_retain_and_release_per_path() {
     let rels: Vec<_> = m3b_collect_expr(&body, &|e| matches!(e, CE::Release { .. }));
     // Both branch tails carry a release of the param binder.
     assert_eq!(rels.len(), 2, "each branch tail releases: {rels:?}");
-    let ys: std::collections::HashSet<ml8::core::LocalId> = rels.iter().map(|e| released_local(e)).collect();
+    let ys: std::collections::HashSet<ml8::core::LocalId> = rels.iter().map(released_local).collect();
     assert_eq!(ys.len(), 1, "both releases target the same binder: {ys:?}");
     // No move of the param inside the branches (non-universal).
     let moves = m3b_collect_expr(&body, &|e| matches!(e, CE::Move { .. }));
@@ -3124,7 +3124,7 @@ fn m3b_let_nonexit_release_keeps_the_binding_and_its_value() {
         CE::Let { value, body, .. } => (value, body),
         _ => unreachable!("filtered to Let nodes"),
     };
-    let apps = m3b_collect_expr(&value2, &|e| matches!(e, CE::App { .. }));
+    let apps = m3b_collect_expr(value2, &|e| matches!(e, CE::App { .. }));
     assert!(!apps.is_empty(), "the binder's value keeps the call (no missing App)");
     // The body is the wrap: Let{t, value: b, body: Seq{Release(Var y), Var t}}.
     match wrap_body.as_ref() {
@@ -3873,7 +3873,7 @@ let main = fun () ->
             });
         }
     }
-    let actual_kinds: Vec<String> = core.rc.eq_plans.iter().map(|p| describe_plan_kind(p)).collect();
+    let actual_kinds: Vec<String> = core.rc.eq_plans.iter().map(describe_plan_kind).collect();
     assert_eq!(actual_kinds, expected_kinds, "eq_plans order/content pinned");
     // Content spot-checks: int → Scalar, string → Seq, option → Adt, col →
     // Adt (immediate ctor tags still tag-dispatched).

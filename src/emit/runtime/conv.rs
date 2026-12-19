@@ -31,7 +31,7 @@ impl<'p> Emitter<'p> {
             _ => 1,
         };
         let to_d = matches!(to, crate::core::CoreScalar::Int(crate::core::IntTy::I32 | crate::core::IntTy::U32));
-        self.comment(&format!("{label}: flat conversion {} -> {} (value-use target)", from.name(), to.name()));
+        self.comment(format!("{label}: flat conversion {} -> {} (value-use target)", from.name(), to.name()));
         // Reserved: 2 locals when the target is 32-bit (the dst pair).
         self.begin_routine(&label, if to_d { 2 } else { 0 }, from_cells, false);
         let src = if from_cells == 2 {

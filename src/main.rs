@@ -316,12 +316,12 @@ fn run(path: &str, mode: Mode) {
 }
 
 /// The `build` subcommand (M6 task 1): `.ml8` → `.rc8` → `motorrc8` →
-/// `xlink` → a linked program image. Every tool invocation uses `current_dir`
-/// + RELATIVE artifact names inside a scratch directory — xlink v1.3.4
-/// mishandles absolute-path positional arguments (M4 disposition) — and the
-/// produced image is guarded to exist and be non-empty (the usage-and-exit-0
-/// quirk). Exit codes: 1 = compile diagnostic (positioned), 2 = usage/IO/tool
-/// failure.
+/// `xlink` → a linked program image. Every tool invocation uses
+/// `current_dir` + RELATIVE artifact names inside a scratch directory —
+/// xlink v1.3.4 mishandles absolute-path positional arguments (M4
+/// disposition) — and the produced image is guarded to exist and be
+/// non-empty (the usage-and-exit-0 quirk). Exit codes: 1 = compile
+/// diagnostic (positioned), 2 = usage/IO/tool failure.
 fn run_build(a: &BuildArgs) {
     use std::process::Command;
 
@@ -421,7 +421,7 @@ fn run_build(a: &BuildArgs) {
                 std::process::exit(2);
             }
         };
-        if reserved.iter().any(|r| *r == name) {
+        if reserved.contains(&name) {
             eprintln!(
                 "ml8 build: extra file `{extra}` collides with the reserved build artifact `{name}` of the main source `{}` — rename the extra",
                 a.source

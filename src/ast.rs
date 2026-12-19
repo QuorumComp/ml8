@@ -8,7 +8,7 @@
 //! Surface notes pinned by the M1 spike (see the report / DESIGN-BRIEF §4):
 //! - Layout blocks are explicit [`Expr::Block`] nodes (`BlkOpen … BlkClose`).
 //! - Constructor application in expressions is a general [`Expr::App`] with a
-//!   [`Expr::Ctor`] head (`B (e1, e2)` = App{Ctor B, [Tuple]}); M2 classifies.
+//!   [`Expr::Ctor`] head (`B (e1, e2)` = App{Ctor B, \[Tuple\]}); M2 classifies.
 //! - `fun p1 p2 -> e` carries both parameter patterns in one [`Expr::Fun`]
 //!   (the multi-param sugar the plan allows).
 //! - `if … elif … else …` keeps its `elif` chain explicit in [`Expr::If`].

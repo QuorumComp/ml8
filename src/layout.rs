@@ -149,10 +149,10 @@ impl<'src, 'a> Pass<'src, 'a> {
 
 /// Run the layout pass. Returns the annotated triple stream
 /// `(start_offset, token, end_offset)` for the parser.
-pub fn layout<'src, 'a>(
+pub fn layout<'src>(
     lexed: &[LexedTok<'src>],
     src: &'src str,
-    lines: &'a Lines,
+    lines: &Lines,
 ) -> Result<Vec<(usize, Tok<'src>, usize)>, LayoutError> {
     let mut p = Pass {
         out: Vec::with_capacity(lexed.len() + 16),

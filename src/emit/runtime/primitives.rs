@@ -320,11 +320,11 @@ impl<'p> Emitter<'p> {
         Ok(())
     }
 
-    /// __ml8_file_alloc() -> file — allocate/zero the handle block: header
-    /// + the 28-byte kernel file struct (payload = 28; BSS_S placement keeps
-    /// it ≥ $4000, the kernel-invisible-below rule). The kernel re-clears
-    /// and fills the struct on open; the zero-fill gives a deterministic
-    /// state before that (volume pointer = 0).
+    /// __ml8_file_alloc() -> file — allocate/zero the handle block:
+    /// header + the 28-byte kernel file struct (payload = 28; BSS_S
+    /// placement keeps it ≥ $4000, the kernel-invisible-below rule). The
+    /// kernel re-clears and fills the struct on open; the zero-fill gives
+    /// a deterministic state before that (volume pointer = 0).
     fn emit_prim_file_alloc(&mut self) -> Result<(), EmitError> {
         self.comment("__ml8_file_alloc() -> file — zeroed 28-byte kernel-struct block");
         // Locals: s_p@1, s_msw@2, s_lsw@3; param unit@4.

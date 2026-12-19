@@ -89,6 +89,10 @@ impl Item {
 }
 
 impl AsmBuf {
+    // Deliberate: `AsmBuf` is the emitter's assembly buffer, constructed
+    // through `new()` inside the emitter; a `Default` impl would grow the
+    // public surface without a consumer (REFACTOR-PLAN public-surface rule).
+    #[allow(clippy::new_without_default)]
     pub fn new() -> AsmBuf {
         AsmBuf {
             items: vec![],
@@ -160,7 +164,7 @@ impl AsmBuf {
                     match self.addr_of(pending.label()) {
                         Some(t) => {
                             let d = t as i64 - from;
-                            if d < -(MAX_NEAR_DISP) || d > MAX_NEAR_DISP {
+                            if !(-MAX_NEAR_DISP..=MAX_NEAR_DISP).contains(&d) {
                                 far = Some((idx, pending.clone()));
                                 break;
                             }

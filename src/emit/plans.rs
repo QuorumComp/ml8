@@ -151,7 +151,7 @@ impl<'p> Emitter<'p> {
         let wl = self.family_wl_label(fam);
         let dtor = self.family_dtor_label(fam);
         self.emit_release_entry(&rel, &wl);
-        self.comment(&format!(
+        self.comment(format!(
             "{dtor}: leaf destructor — return the block to the allocator (inline free, call-free)"
         ));
         self.begin_routine(&dtor, 2, 1, false);
@@ -164,7 +164,7 @@ impl<'p> Emitter<'p> {
     /// onto the family worklist at zero, guarded drain. The drain jal
     /// clobbers HL, so the entry saves it.
     fn emit_release_entry(&mut self, rel: &str, wl: &str) {
-        self.comment(&format!(
+        self.comment(format!(
             "release(ptr) family `{wl}` — rc==0 immortals are no-ops; a dead block threads onto the worklist via its rc field"
         ));
         self.begin_routine(rel, 2, 1, true);
@@ -296,7 +296,7 @@ impl<'p> Emitter<'p> {
     /// that one load feeds every comparison of the chain.
     fn emit_tagdispatch_dtor(&mut self, label: &str, inst: u32, tag_fields: &[Vec<usize>]) -> Result<(), EmitError> {
         let a = self.adt(inst).clone();
-        self.comment(&format!(
+        self.comment(format!(
             "{label}: tag dispatch — release the live constructor's pointer fields, then free"
         ));
         // Releases children (jal) → saves HL. Reserved locals: 2.
@@ -347,7 +347,7 @@ impl<'p> Emitter<'p> {
         let elem_ty = cons.fields.first().map(|f| f.ty.clone());
         let _ = &elem_ty;
         let rel_self = self.family_release_label(&Family::Adt(inst));
-        self.comment(&format!(
+        self.comment(format!(
             "{label}: single-spine list destructor — O(n) loop; exclusive tails transfer, shared tails release"
         ));
         // Releases children + self-releases (jal) → saves HL. Reserved: 4.
@@ -442,7 +442,7 @@ impl<'p> Emitter<'p> {
             .collect();
         let label = format!("ml8_dtor_cl{}", fid);
         let saves_hl = !pointer_caps.is_empty();
-        self.comment(&format!(
+        self.comment(format!(
             "{label}: closure-record destructor — release the pointer captures, then free"
         ));
         self.begin_routine(&label, 2, 1, saves_hl);
@@ -473,7 +473,7 @@ impl<'p> Emitter<'p> {
             .map(|f| (f.offset, f.ty.clone()))
             .collect();
         let saves_hl = !pointer_fields.is_empty();
-        self.comment(&format!(
+        self.comment(format!(
             "{dtor}: tuple destructor — release the pointer fields, then free"
         ));
         self.begin_routine(&dtor, 2, 1, saves_hl);
@@ -645,7 +645,7 @@ impl<'p> Emitter<'p> {
     /// Emit one Eq-node routine body from its recorded plan + type.
     pub(crate) fn emit_eq_routine(&mut self, rec: &super::EqNodeRec) -> Result<(), EmitError> {
         let saves_hl = self.plan_calls(&rec.plan);
-        self.comment(&format!("{}: structural equality (a, b) -> bool", rec.label));
+        self.comment(format!("{}: structural equality (a, b) -> bool", rec.label));
         // K10b: a 32-bit comparison carries TWO cells per side (MSW at the
         // lower slot index) — the param area is sized from the compared type
         // and `b` starts at the second side's base.
@@ -952,7 +952,7 @@ impl<'p> Emitter<'p> {
                     "internal: instance {inst} referenced without a structural plan"
                 ))
             })?;
-        self.comment(&format!("{label}: instance equality routine (a, b) -> bool"));
+        self.comment(format!("{label}: instance equality routine (a, b) -> bool"));
         match &plan {
             EqPlan::ListSpine { nil_tag, cons_tag, elem, .. } => {
                 self.emit_eq_spine(&label, inst, *nil_tag, *cons_tag, elem)?;

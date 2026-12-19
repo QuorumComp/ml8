@@ -27,6 +27,7 @@
 //! works on strict subtrees of the (finite, depth-bounded) source patterns.
 
 use std::collections::HashMap;
+use std::slice::from_ref;
 use std::sync::Arc;
 
 use crate::ast::Pattern as APat;
@@ -152,7 +153,7 @@ fn cons_info(ctors: &HashMap<String, Arc<CtorInfo>>, span: Span) -> Result<Arc<C
 /// `ty`)? Used for `let`/`fun` parameter positions (brief §3.2: a refutable
 /// parameter pattern is an error).
 pub fn is_irrefutable(typer: &mut Typer, ty: &UType, pat: &NP) -> bool {
-    first_gap(typer, &[ty.clone()], vec![vec![pat.clone()]]).is_none()
+    first_gap(typer, from_ref(ty), vec![vec![pat.clone()]]).is_none()
 }
 
 /// Check that `arms` cover every value of `ty`. On failure returns a
@@ -164,7 +165,7 @@ pub fn check_exhaustive(
     match_span: Span,
 ) -> Result<(), TypeError> {
     let rows: Vec<Vec<NP>> = arms.iter().cloned().map(|a| vec![a]).collect();
-    match first_gap(typer, &[ty.clone()], rows) {
+    match first_gap(typer, from_ref(ty), rows) {
         None => Ok(()),
         Some(gap) => Err(TypeError::new(match_span, format!("non-exhaustive match: {gap}"))),
     }
@@ -232,7 +233,9 @@ fn first_gap(typer: &mut Typer, cols: &[UType], rows: Vec<Vec<NP>>) -> Option<St
             // Intentional `if_same_then_else` shape: an integer-kind variable
             // and an ordinary variable covered by a catch-all arm both route to
             // the same infinite-domain handler, but the two guards express
-            // different coverage rules — keep them separate for readability.
+            // different coverage rules — keep them separate for readability
+            // (Batch 0 record; the allowance keeps the F2 lint gate honest).
+            #[allow(clippy::if_same_then_else)]
             if typer.kind_of(*v) == VarKind::Int {
                 infinite_gap(typer, rest, &rows)
             } else if rows.iter().any(|r| matches!(r[0], NP::CatchAll)) {

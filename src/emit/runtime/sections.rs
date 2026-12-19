@@ -18,13 +18,13 @@ impl<'p> Emitter<'p> {
         s.push_str("RC8_SP_BC\tEQU\t$01\n");
         s.push_str("RC8_SP_DE\tEQU\t$02\n");
         s.push_str("RC8_SP_HL\tEQU\t$03\n");
-        s.push_str("\n");
+        s.push('\n');
         s.push_str("; -- Kernel syscall immediates: abstract id n -> SYS (8+n) --------------\n");
         s.push_str("; (the kernel's vector table starts at $0040 = SYS 8; SYS n jumps to n*8)\n");
         for (i, name) in SYS_NAMES.iter().enumerate() {
             s.push_str(&format!("ML8_SYS_{name}\tEQU\t{}\n", SYS_IMM_BASE + i as u16));
         }
-        s.push_str("\n");
+        s.push('\n');
         s.push_str(&format!("; -- Heap configuration (--heap, default {DEFAULT_HEAP_SIZE}) --------\n"));
         s.push_str(&format!("ML8_HEAP_SIZE\tEQU\t{}\n", self.heap_size));
         s.push('\n');

@@ -62,13 +62,13 @@ impl<'p> Emitter<'p> {
             let grew_f = self.needs.families.len();
             let grew_c = self.needs.cl_codes.len();
             while fi < self.needs.families.len() {
-                let fam = self.needs.families[fi].clone();
+                let fam = self.needs.families.get(fi).expect("loop bound: fi < families.len()").clone();
                 fi += 1;
                 self.emit_family(&fam)?;
             }
             if self.needs.families.iter().any(|f| matches!(f, Family::Cl)) {
                 while ci < self.needs.cl_codes.len() {
-                    let fid = self.needs.cl_codes[ci];
+                    let fid = *self.needs.cl_codes.get(ci).expect("loop bound: ci < cl_codes.len()");
                     ci += 1;
                     self.emit_closure_dtor(fid)?;
                 }

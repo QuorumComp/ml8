@@ -88,7 +88,7 @@
 //!   M3b's arity analysis decides direct n-ary calls vs wrapper closures.
 //!   Tail positions, frame padding and closure conversion are M3b's; M3a
 //!   pins only evaluation order and shapes. Every [`CoreExpr::App`] this pass
-//!   emits carries the placeholder [`TailMark::NonTail`] and every
+//!   emits carries the placeholder [`crate::core::TailMark::NonTail`] and every
 //!   [`CoreFn`] the placeholder ABI — [`crate::closure::closure_convert`]
 //!   recomputes both over the whole program.
 //! - **Determinism**: every table is a `Vec` in creation/walk order; hash

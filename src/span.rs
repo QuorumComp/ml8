@@ -46,6 +46,10 @@ impl Lines {
 
     /// Number of lines (a trailing newline does not open a new line for token
     /// purposes; this is `line_starts.len()`).
+    // Deliberate: `line_starts` always holds the offset 0, so `Lines` is
+    // never empty — an `is_empty` would be a constant false. The lint's
+    // premise does not apply; callers ask `line_of`/`col_of`, not emptiness.
+    #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         self.line_starts.len()
     }

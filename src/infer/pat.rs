@@ -150,8 +150,6 @@ impl Infer {
         Ok((TPat::Annotated { pat: Box::new(tp), ann: ann.clone(), span }, ann))
     }
 
-
-
     /// Bind a pattern variable, returning the inference-assigned local slot
     /// id (M3 handoff: the id is retained on [`TPat::Var`] / [`TPat::As`] so
     /// monomorphization can map [`RefTarget::Local`] references to binders).

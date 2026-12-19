@@ -265,6 +265,10 @@ impl<'p> Emitter<'p> {
     }
 
     /// Park a value into slot `dst` (Double values take `dst`/`dst+1`).
+    // Deliberate `to_*` name: the emitter's destination vocabulary (a value
+    // is parked INTO a slot); emission mutates state, so `&mut self` is
+    // required and the conversion-style `self` convention does not apply.
+    #[allow(clippy::wrong_self_convention)]
     pub(crate) fn to_slot(&mut self, v: &VRef, dst: u16) -> Result<(), EmitError> {
         match v {
             VRef::None => Ok(()),
@@ -326,6 +330,9 @@ impl<'p> Emitter<'p> {
     }
 
     /// Ensure a word-class value is in the FT cache.
+    // Deliberate `to_*` name (emitter destination vocabulary); `&mut self`
+    // required — see `to_slot`.
+    #[allow(clippy::wrong_self_convention)]
     pub(crate) fn to_ft(&mut self, v: &VRef) -> Result<(), EmitError> {
         match v {
             VRef::FT | VRef::Ladder => Ok(()),
@@ -350,6 +357,9 @@ impl<'p> Emitter<'p> {
     }
 
     /// Ensure a byte-class value is in T.
+    // Deliberate `to_*` name (emitter destination vocabulary); `&mut self`
+    // required — see `to_slot`.
+    #[allow(clippy::wrong_self_convention)]
     pub(crate) fn to_t(&mut self, v: &VRef) -> Result<(), EmitError> {
         match v {
             VRef::FT | VRef::T => Ok(()),
@@ -414,8 +424,6 @@ impl<'p> Emitter<'p> {
             }
         }
     }
-
-    /// Indirect (closure-record) non-tail call: the record cell is arg 0 (the
 
     /// Tail-call sequence (brief §3.6; M4 review K9/K13): arguments are
     /// already evaluated into scratch slots (`temps`, in callee slot order —

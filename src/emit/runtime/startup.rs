@@ -13,9 +13,9 @@ const VECTOR_PAGE_START: u32 = 0x0040;
 const VECTOR_PAGE_SIZE: u32 = 0xC0;
 
 /// Trap messages — the exact fixed strings (brief §3.4).
-pub(crate) const MSG_OOM: &[u8] = b"ml8: out of memory\n";
-pub(crate) const MSG_DIV: &[u8] = b"ml8: division by zero\n";
-pub(crate) const MSG_SYS: &[u8] = b"ml8: invalid syscall\n";
+pub(super) const MSG_OOM: &[u8] = b"ml8: out of memory\n";
+pub(super) const MSG_DIV: &[u8] = b"ml8: division by zero\n";
+pub(super) const MSG_SYS: &[u8] = b"ml8: invalid syscall\n";
 
 impl<'p> Emitter<'p> {
     // =========================================================================
@@ -123,7 +123,7 @@ impl<'p> Emitter<'p> {
         // happen AFTER the link-carrying routine returns, with HL dead
         // afterwards (SYS KExit never returns).
         self.emit_restore_sp_hl();
-        self.il(2, format!("\tsys\tML8_SYS_EXIT"));
+        self.il(2, "\tsys\tML8_SYS_EXIT".to_string());
         self.blank();
 
         // -- the SP-restore routine ----------------------------------------------
@@ -154,7 +154,7 @@ impl<'p> Emitter<'p> {
 
     /// One trap path: restore SPs → print the exact message → SYS KExit.
     pub(super) fn emit_trap(&mut self, label: &str, msg: &str, len: usize) {
-        self.comment(&format!("{label} — trap order: restore SPs → print → KExit (brief §3.4)"));
+        self.comment(format!("{label} — trap order: restore SPs → print → KExit (brief §3.4)"));
         self.label(label);
         self.il(5, "\tjal\tml8_restore_sps");
         // K4: SP_HL inline (the routine cannot do it — the write would eat

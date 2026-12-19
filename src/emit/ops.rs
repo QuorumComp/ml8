@@ -257,7 +257,7 @@ impl<'p> Emitter<'p> {
                     self.load_op_ft(l)?;
                     let x = *x;
                     let signed = (x as i16) as i32;
-                    if signed >= -128 && signed <= 127 {
+                    if (-128..=127).contains(&signed) {
                         self.il(2, format!("\t{mnem}\tft,{}", signed as i8));
                     } else {
                         self.il(4, format!("\t{mnem}\tft,{}", fmt16(x)));

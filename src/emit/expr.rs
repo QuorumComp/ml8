@@ -120,7 +120,7 @@ impl<'p> Emitter<'p> {
         if local_cells + param_cells > 127 {
             return Err(EmitError::frame_too_large(span, &label, local_cells + param_cells));
         }
-        self.label(format!("{label}"));
+        self.label(label.to_string());
         self.ctx = Some(mk_ctx(false, local_cells));
         self.emit_prologue();
         let result = self.expr(&body)?;
@@ -538,13 +538,13 @@ impl<'p> Emitter<'p> {
                 self.il(1, "\tld\tft,de");
                 self.il(4, "\tadd\tft,4");
                 self.load_word_ft(); // K5 load: FT = the value's length
-                self.il(4, format!("\tld\tbc,{}", fmt16(*len as u16)));
+                self.il(4, format!("\tld\tbc,{}", fmt16(*len)));
                 self.il(1, "\tcmp\tft,bc");
                 self.jump(Jump::Jcc("ne".into(), fail_label.to_string()));
                 let args = [
                     Arg { v: VRef::Slot(s), cells: 1 },
                     Arg { v: VRef::Label(sl), cells: 1 },
-                    Arg { v: VRef::Imm(*len as u16), cells: 1 },
+                    Arg { v: VRef::Imm(*len), cells: 1 },
                 ];
                 self.needs.eqseq = true;
                 self.call_internal("ml8_eqseq", &args, ValueClass::Byte)?;
@@ -1198,10 +1198,9 @@ pub(crate) fn collect_binders(body: &CoreExpr) -> Vec<(LocalId, CoreType)> {
                     for s in arm.steps.iter().rev() {
                         match s {
                             CoreStep::ExtractCtorField { out: l, ty, .. }
-                            | CoreStep::ExtractTupleField { out: l, ty, .. } => {
-                                if seen.insert(*l) {
-                                    out.push((*l, ty.clone()));
-                                }
+                            | CoreStep::ExtractTupleField { out: l, ty, .. }
+                            if seen.insert(*l) => {
+                                out.push((*l, ty.clone()));
                             }
                             _ => {}
                         }

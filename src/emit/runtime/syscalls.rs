@@ -5,7 +5,7 @@ use crate::emit::Emitter;
 /// The kernel syscall immediates (abstract id → immediate = 8 + id; the
 /// kernel's vector table starts at $0040 = SYS 8 and `SYS n` jumps to n*8).
 pub(super) const SYS_IMM_BASE: u16 = 8;
-pub(crate) const SYS_NAMES: [&str; 19] = [
+pub(super) const SYS_NAMES: [&str; 19] = [
     "RESET", "CLEARSCREEN", "TEXTSETATTRIBUTES", "CHAROUT", "EXECUTE", "EXIT", "DBGCHAROUT",
     "CHARIN", "GETBLOCKDEVICE", "GETVOLUME", "OPENDIRECTORY", "READDIRECTORY", "PRINTERROR",
     "GETCOMMANDLINE", "OPENFILE", "CLOSEFILE", "READFILE", "CLOSEDIRECTORY", "GETKERNELVERSION",
@@ -89,9 +89,10 @@ impl<'p> Emitter<'p> {
         self.ctx = None;
         self.blank();
         // The 19 stubs: arg load + SYS + epilogue (each contiguous, each
-        // returning through its own epilogue copy).
-        for i in 0..19usize {
-            self.comment(&format!("stub {i}: SYS {} ({})", SYS_IMM_BASE + i as u16, SYS_NAMES[i]));
+        // returning through its own epilogue copy). Driven by SYS_NAMES —
+        // the same table the EQU block is generated from.
+        for (i, name) in SYS_NAMES.iter().enumerate() {
+            self.comment(format!("stub {i}: SYS {} ({})", SYS_IMM_BASE + i as u16, name));
             self.code.label(format!("ml8_sys_stub_{i}"));
             // a1 → FT (parked on the FT ring), a2 → BC, a3 → DE.
             self.il(2, "\tpick\tde,2");

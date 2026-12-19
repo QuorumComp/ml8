@@ -24,9 +24,21 @@ pub mod types;
 pub mod unify;
 
 // The LALRPOP-generated parser (parser of record — no fallback parser,
-// DESIGN-BRIEF §3.7). Generated into OUT_DIR/parser.rs by build.rs.
-use lalrpop_util::lalrpop_mod;
-lalrpop_mod!(pub parser);
+// DESIGN-BRIEF §3.7). Generated into OUT_DIR/parser.rs by build.rs; never
+// hand-edited. The generated file sits outside the Clippy gate surface
+// (docs/IMPLEMENTATION.md lint policy): LALRPOP's embedded `#[allow]` blocks
+// do not cover every generated shape (measured: `vec_box`, `type_complexity`),
+// so `clippy::all` is allowed here at the module boundary. The one known
+// rustc warning in the generated file (`unreachable_code` — LALRPOP's
+// `map_err` shape) stays visible in plain rustc builds and is silenced only
+// under Clippy, where `-D warnings` would otherwise fail on generated code.
+#[allow(clippy::all)]
+#[cfg_attr(clippy, allow(unreachable_code))]
+mod generated {
+    use lalrpop_util::lalrpop_mod;
+    lalrpop_mod!(pub parser);
+}
+pub use generated::parser;
 
 use std::convert::Infallible;
 
@@ -53,7 +65,10 @@ where
         std::thread::Builder::new()
             .stack_size(WORKER_STACK_SIZE)
             .spawn_scoped(s, work)
-            .expect(&format!("spawn ml8 {stage} thread"))
+            // `unwrap_or_else` keeps the stage-specific message (and the
+            // error's Debug tail, exactly as `expect` renders it) while
+            // formatting lazily — only a spawn failure pays for it.
+            .unwrap_or_else(|e| panic!("spawn ml8 {stage} thread: {e:?}"))
             .join()
             .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
     })
@@ -114,7 +129,7 @@ pub fn parse_program(src: &str) -> Result<Program, FrontError<'_>> {
     let lines = Lines::new(src);
     let stream = layout::layout(&lexed, src, &lines).map_err(FrontError::Layout)?;
     let parser = parser::ProgramParser::new();
-    let program = parser.parse(stream.into_iter()).map_err(FrontError::Parse)?;
+    let program = parser.parse(stream).map_err(FrontError::Parse)?;
     match crate::ast::check_nesting_depth(&program, MAX_NESTING_DEPTH) {
         Ok(()) => Ok(program),
         Err(e) => {

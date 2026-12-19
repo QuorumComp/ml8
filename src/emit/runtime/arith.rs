@@ -173,7 +173,7 @@ impl<'p> Emitter<'p> {
     pub(super) fn emit_udiv_core(&mut self, label: &str, want: u8) {
         // want: 0 = quotient, 1 = remainder.
         // Locals: cnt@1, q@2, r@3; params a@4, b@5. Leaf.
-        self.comment(&format!("{label} — 16-iteration shift-subtract (divisor pre-checked non-zero)"));
+        self.comment(format!("{label} — 16-iteration shift-subtract (divisor pre-checked non-zero)"));
         self.begin_routine(label, 3, 2, false);
         self.il(4, "\tld\tft,$10");
         self.store_ft_slot(1); // cnt = 16
@@ -381,7 +381,7 @@ impl<'p> Emitter<'p> {
     /// The shared 32-bit unsigned long-division loop: 32 fixed iterations,
     /// word-pair registers (the divisor is pre-checked non-zero).
     fn emit_udiv32_core(&mut self, label: &str, want: u8) {
-        self.comment(&format!("{label} — 32-iteration shift-subtract on word pairs"));
+        self.comment(format!("{label} — 32-iteration shift-subtract on word pairs"));
         // Locals: cnt@1, q_m@2, q_l@3, r_m@4, r_l@5, bs@6;
         // params a_m@7, a_l@8, b_m@9, b_l@10. Leaf.
         self.begin_routine(label, 6, 4, false);
@@ -659,7 +659,7 @@ impl<'p> Emitter<'p> {
             crate::core::CoreBinOp::Asr => "ml8_sar32",
             _ => return Err(EmitError::internal("internal: not a shift op")),
         };
-        self.comment(&format!("{name}(a32, count) -> ladder — 32-bit shift assembled from both words"));
+        self.comment(format!("{name}(a32, count) -> ladder — 32-bit shift assembled from both words"));
         // Locals: c@1, tmp@2, m@3, rmsw@4, rlsw@5; params a_m@6, a_l@7, cnt@8.
         self.begin_routine(name, 5, 3, false);
         let a_m = self.rparam(0);
