@@ -64,6 +64,27 @@ ml8 build <file.ml8> [-o <out.np>] [--heap <n>] [--map <file>] [--keep-asm]
   `mcopy`/`mdir` (mtools). Env overrides: `HC800_EMULATOR`, `HC800_FW`,
   `HC800_FONT`, `HC800_DISK`, `ML8_BIN`.
 
+## Toolchain, formatting and lint policy
+
+The tested toolchain is `rustc`/`cargo` 1.100.1, `rustfmt` 1.11.0 and Clippy
+0.1.100. `rust-toolchain.toml` pins channel 1.100.1 with the `rustfmt` and
+`clippy` components; on a local Arch system without rustup the system rustc
+honored by Cargo is the pinned version.
+
+Formatting is hand-maintained in this repository. Do not run `cargo fmt` over
+existing files: measured with `cargo fmt --all -- --check`, the compact enum
+and pipeline style would be rewritten across 28 files (22 under `src/`, 6 test
+files), producing a review-hostile diff with no semantic benefit. Match the
+surrounding compact style instead.
+
+Clippy policy: hand-written sources and tests are the gate surface. After the
+final refactor batch cleans mechanical findings individually, the project gates
+`cargo clippy --all-targets -- -D warnings`. Warnings inside the LALRPOP-generated
+`parser.rs` are suppressed at the module boundary or excluded from the gate;
+they are not fixed by editing generated code. Until that final batch, interim
+Clippy warnings are expected and are not acceptance failures. The staging and
+disposition record is [REFACTOR-PLAN.md](../REFACTOR-PLAN.md).
+
 ## Tests and evidence
 
 ```sh
@@ -150,6 +171,11 @@ in [IMPLEMENTATION-PLAN.md](../IMPLEMENTATION-PLAN.md).
   M6.1 and the F-3 investigation), the milestone acceptance records, the
   defect history (F-1, F-2, F-3, MAJOR-1 — each recorded, fixed and
   re-reviewed) and the commit history.
+- [REFACTOR-PLAN.md](../REFACTOR-PLAN.md) — the structural/code-health
+  refactor campaign: batch order, per-batch scope and module-split maps,
+  behavior-preserving non-negotiables, verification gates and the do-not-refactor
+  list. This is staging for the refactor only; it does not replace the design
+  brief or milestone record.
 - [V2-PLAN.md](../V2-PLAN.md) — the v2 roadmap: staged milestones after the
   accepted v1 PoC (board-gate close, modules/conversions, local recursion,
   the `ref` cycle-strategy gate, data structures, codegen performance), the

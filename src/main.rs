@@ -46,10 +46,6 @@
 use ml8::span::Lines;
 use ml8::FrontError;
 
-/// Stack size for the CLI worker (matches [`ml8::infer::TYPECHECK_STACK_SIZE`];
-/// the typechecker also spawns its own large-stack worker internally).
-const CLI_STACK_SIZE: usize = 32 * 1024 * 1024;
-
 /// One parsed command line.
 enum Mode {
     /// Default: parse + typecheck, print the dump and inferred types.
@@ -233,14 +229,7 @@ fn main() {
     let (mode, path) = parse_args(&args);
     // F1: run on a worker with an explicit large stack so the deep
     // recursion of every accepted program is safe in any profile.
-    let result = std::thread::Builder::new()
-        .stack_size(CLI_STACK_SIZE)
-        .spawn(move || run(&path, mode))
-        .expect("spawn ml8 CLI thread")
-        .join();
-    if let Err(payload) = result {
-        std::panic::resume_unwind(payload);
-    }
+    ml8::on_worker("CLI", move || run(&path, mode));
 }
 
 fn run(path: &str, mode: Mode) {
@@ -454,7 +443,11 @@ fn run_build(a: &BuildArgs) {
         match dest.extension().and_then(|e| e.to_str()) {
             Some("asm") => {
                 let obj = dest.with_extension("o");
-                let obj_name = obj.file_name().unwrap().to_string_lossy().into_owned();
+                let obj_name = obj
+                    .file_name()
+                    .expect("build artifact path has a file name")
+                    .to_string_lossy()
+                    .into_owned();
                 let asm_name = name.clone();
                 if run_tool(&motor, &["-o", &obj_name, &asm_name], "assembling extra").is_err() {
                     std::fs::remove_dir_all(&wd).ok();

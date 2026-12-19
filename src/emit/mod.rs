@@ -206,6 +206,8 @@ mod plans;
 mod runtime;
 
 use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
+use std::ops::{Deref, DerefMut};
 
 use crate::core::{
     AdtInstId, BuiltinId, CoreCallee, CoreEntry, CoreError, CoreExpr, CoreFnShape, CoreProgram,
@@ -262,10 +264,6 @@ impl From<CoreError> for EmitError {
     }
 }
 
-/// Worker stack size for emission (the M2/M3 pattern: passes run on a
-/// scoped large-stack worker; see the module docs' depth strategy).
-pub const EMIT_STACK_SIZE: usize = 32 * 1024 * 1024;
-
 /// Emit ASMotor source for a finished Core program. `heap_size` is the
 /// `--heap` configuration (bytes reserved for `ml8_heap` in BSS_S). The
 /// limit arithmetic is 16-bit, so a heap larger than the word window is a
@@ -283,22 +281,10 @@ pub fn emit_program(prog: &CoreProgram, heap_size: u32) -> Result<String, EmitEr
     }
     // Run on a scoped large-stack worker (module docs: depth strategy).
     let prog = prog.clone();
-    std::thread::scope(|s| {
-        let handle = std::thread::Builder::new()
-            .stack_size(EMIT_STACK_SIZE)
-            .spawn_scoped(
-                s,
-                move || {
-                    let mut em = Emitter::new(&prog, heap_size);
-                    em.run()?;
-                    em.assemble_file()
-                },
-            )
-            .expect("spawn ml8 emit thread");
-        match handle.join() {
-            Ok(r) => r,
-            Err(payload) => std::panic::resume_unwind(payload),
-        }
+    crate::on_worker("emit", move || {
+        let mut em = Emitter::new(&prog, heap_size);
+        em.run()?;
+        em.assemble_file()
     })
 }
 
@@ -328,6 +314,76 @@ pub(crate) struct EqNodeRec {
     pub cmp_ty: CoreType,
 }
 
+/// An insertion-ordered set: `Vec` for first-encounter output order plus a
+/// `HashSet` for O(1) membership. Emission is deterministic only while both
+/// views agree, so every ordered runtime collection goes through this helper
+/// instead of hand-maintaining a pair that can drift.
+#[derive(Clone)]
+pub(crate) struct OrderedSet<T> {
+    items: Vec<T>,
+    seen: HashSet<T>,
+}
+
+impl<T> Default for OrderedSet<T> {
+    fn default() -> Self {
+        OrderedSet { items: Vec::new(), seen: HashSet::new() }
+    }
+}
+
+impl<T: Clone + Eq + Hash> OrderedSet<T> {
+    /// Insert `value` if it is not already present; returns whether it was
+    /// inserted (the first-encounter winner).
+    fn insert(&mut self, value: T) -> bool {
+        if self.seen.contains(&value) {
+            return false;
+        }
+        self.seen.insert(value.clone());
+        self.items.push(value);
+        true
+    }
+
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    fn iter(&self) -> std::slice::Iter<'_, T> {
+        self.items.iter()
+    }
+}
+
+impl<T> Deref for OrderedSet<T> {
+    type Target = Vec<T>;
+    fn deref(&self) -> &Self::Target {
+        &self.items
+    }
+}
+
+impl<T> DerefMut for OrderedSet<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.items
+    }
+}
+
+impl<T> IntoIterator for OrderedSet<T> {
+    type Item = T;
+    type IntoIter = std::vec::IntoIter<T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.into_iter()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a OrderedSet<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.iter()
+    }
+}
+
 /// Needs collected during body emission, resolved by the runtime phase.
 #[derive(Default)]
 pub(crate) struct Needs {
@@ -338,35 +394,31 @@ pub(crate) struct Needs {
     pub trap_div: bool,
     pub trap_sys: bool,
     /// Release/dtor families, in first-encounter order (deterministic).
-    pub families: Vec<Family>,
-    pub family_seen: HashSet<Family>,
+    pub families: OrderedSet<Family>,
     /// Equality: per-node routines (pre-walk order; `eq_node_ctr_used`
     /// counts the real-pass emissions) and per-instance structural plans.
+    /// `eq_nodes` is a sequence (one record per Eq node, labels unique);
+    /// the instance collections are deduplicated in first-encounter order.
     pub eq_nodes: Vec<EqNodeRec>,
     pub eq_node_ctr_used: usize,
-    pub eq_instances: Vec<AdtInstId>,
-    pub eq_instance_seen: HashSet<AdtInstId>,
-    pub eq_instance_structural: HashSet<AdtInstId>,
+    pub eq_instances: OrderedSet<AdtInstId>,
+    pub eq_instance_structural: OrderedSet<AdtInstId>,
     pub eq_instance_plan: HashMap<AdtInstId, crate::core::EqPlan>,
     /// String/bytes content equality helper (TestStrEq + Seq plans).
     pub eqseq: bool,
     /// String ordering helper (Ord on the string domain).
     pub ord_str: bool,
     /// Closure code functions whose records exist (drain dispatch chain).
-    pub cl_codes: Vec<FnId>,
-    pub cl_codes_seen: HashSet<FnId>,
-    /// `raw` members referenced.
+    pub cl_codes: OrderedSet<FnId>,
+    /// `raw` members referenced (membership only; emission order is fixed).
     pub raw: HashSet<&'static str>,
     /// M5 internal primitives referenced (`__ml8_*` — hand-written runtime
     /// routines emitted under their own names; first-encounter order).
-    pub primitives: Vec<String>,
-    pub primitive_seen: HashSet<String>,
+    pub primitives: OrderedSet<String>,
     /// Conversion endpoints referenced as values (`ml8_builtin_{name}`).
-    pub convs: Vec<(CoreScalar, CoreScalar)>,
-    pub conv_seen: HashSet<(CoreScalar, CoreScalar)>,
+    pub convs: OrderedSet<(CoreScalar, CoreScalar)>,
     /// Extern declarations referenced (wrappers emitted).
-    pub externs: Vec<ExternId>,
-    pub extern_seen: HashSet<ExternId>,
+    pub externs: OrderedSet<ExternId>,
     /// Arithmetic helpers needed.
     pub mul16: bool,
     pub mul32: bool,
@@ -374,17 +426,14 @@ pub(crate) struct Needs {
     pub div32: bool,
     pub shifts32: bool,
     /// Global cells to allocate (referenced or initialised).
-    pub globals: Vec<GlobalId>,
-    pub global_seen: HashSet<GlobalId>,
+    pub globals: OrderedSet<GlobalId>,
     /// Statics to emit (referenced).
-    pub statics: Vec<StaticId>,
-    pub static_seen: HashSet<StaticId>,
+    pub statics: OrderedSet<StaticId>,
     /// Labels to IMPORT (extern target symbols; a namespace member the
     /// standalone builtin path leaves to an external object — the M5
     /// combined path compiles the stdlib in-program, so its members are
     /// ordinary function instances and never import).
-    pub imports: Vec<String>,
-    pub import_seen: HashSet<String>,
+    pub imports: OrderedSet<String>,
 }
 
 pub(crate) struct Emitter<'p> {
@@ -398,7 +447,6 @@ pub(crate) struct Emitter<'p> {
     ctx: Option<frame::FnCtx>,
     /// Reachable function set (computed by the driver).
     reach: Vec<bool>,
-    #[allow(dead_code)]
     heap_size: u32,
 }
 
@@ -460,7 +508,6 @@ impl<'p> Emitter<'p> {
         layout::value_class(ty, self.prog, &self.idx)
     }
 
-    #[allow(dead_code)]
     fn storage_of(&self, ty: &CoreType) -> u16 {
         layout::storage_size(ty, self.prog, &self.idx)
     }
@@ -501,30 +548,22 @@ impl<'p> Emitter<'p> {
             Some(f) => f,
             None => return Ok(None),
         };
-        if self.needs.family_seen.insert(fam.clone()) {
-            self.needs.families.push(fam.clone());
-        }
+        self.needs.families.insert(fam.clone());
         Ok(Some(fam))
     }
 
     fn note_global(&mut self, gid: GlobalId) {
-        if self.needs.global_seen.insert(gid) {
-            self.needs.globals.push(gid);
-        }
+        self.needs.globals.insert(gid);
     }
 
     fn note_static(&mut self, sid: StaticId) {
-        if self.needs.static_seen.insert(sid) {
-            self.needs.statics.push(sid);
-        }
+        self.needs.statics.insert(sid);
     }
 
     /// Note a closure code function (drain dispatch chain member).
     fn note_cl_code(&mut self, fid: FnId) {
         if self.fn_at(fid).abi.shape == CoreFnShape::Closure {
-            if self.needs.cl_codes_seen.insert(fid) {
-                self.needs.cl_codes.push(fid);
-            }
+            self.needs.cl_codes.insert(fid);
         }
     }
 
@@ -552,10 +591,7 @@ impl<'p> Emitter<'p> {
         if b.primitive {
             // M5: a reserved `__ml8_*` primitive — the runtime phase emits
             // the hand-written routine under the label (its own name).
-            let label = b.label.clone();
-            if self.needs.primitive_seen.insert(label.clone()) {
-                self.needs.primitives.push(label);
-            }
+            self.needs.primitives.insert(b.label.clone());
             return;
         }
         match (b.ns.as_deref(), b.member.as_deref(), &b.conv) {
@@ -576,9 +612,7 @@ impl<'p> Emitter<'p> {
                 _ => {}
             },
             (None, None, Some((from, to))) => {
-                if self.needs.conv_seen.insert((*from, *to)) {
-                    self.needs.convs.push((*from, *to));
-                }
+                self.needs.convs.insert((*from, *to));
             }
             (Some(_), Some(_), None) => {
                 // A namespace member with no compiled definition behind it
@@ -587,23 +621,16 @@ impl<'p> Emitter<'p> {
                 // references are ordinary function instances). The call
                 // references the label; import it so the link resolves once
                 // an external object provides it.
-                let label = b.label.clone();
-                if self.needs.import_seen.insert(label.clone()) {
-                    self.needs.imports.push(label);
-                }
+                self.needs.imports.insert(b.label.clone());
             }
             _ => {}
         }
     }
 
     fn collect_extern_needs(&mut self, eid: ExternId) {
-        if self.needs.extern_seen.insert(eid) {
-            self.needs.externs.push(eid);
-        }
+        self.needs.externs.insert(eid);
         let name = self.extern_at(eid).name.clone();
-        if self.needs.import_seen.insert(name.clone()) {
-            self.needs.imports.push(name);
-        }
+        self.needs.imports.insert(name);
     }
 
     /// Peel a curried arrow chain into (param types, result).
@@ -613,16 +640,7 @@ impl<'p> Emitter<'p> {
         what: &str,
         span: Span,
     ) -> Result<(Vec<CoreType>, CoreType), EmitError> {
-        let mut args = vec![];
-        let mut cur = ty.clone();
-        while let CoreType::Fun(f) = &cur {
-            args.push(f.arg.clone());
-            cur = f.res.clone();
-        }
-        if args.is_empty() {
-            return Err(EmitError::new(span, format!("internal: `{what}` is not a function type")));
-        }
-        Ok((args, cur))
+        crate::core::peel_arrow(ty, span, what).map_err(EmitError::from)
     }
 }
 
@@ -774,6 +792,5 @@ enum Root {
 }
 
 /// The depth limit this module inherits (re-exported for docs/tests).
-#[allow(dead_code)]
 pub const INHERITED_CORE_DEPTH_LIMIT: u32 = CORE_DEPTH_LIMIT;
 

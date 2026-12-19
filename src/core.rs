@@ -227,6 +227,9 @@ impl CoreError {
     pub fn new(span: Span, msg: impl Into<String>) -> CoreError {
         CoreError { span, msg: msg.into() }
     }
+    pub(crate) fn internal(msg: impl Into<String>) -> CoreError {
+        CoreError { span: Span::default(), msg: msg.into() }
+    }
 }
 
 impl fmt::Display for CoreError {
@@ -452,6 +455,71 @@ impl CoreType {
     }
 }
 
+/// Escape an identifier fragment for mangling: `_` → `__` (source identifiers
+/// are ASCII, so the escape is unambiguous and keeps mangled labels inside the
+/// ASMotor symbol charset `[A-Za-z0-9_]`). Shared by the monomorphizer and
+/// closure conversion so both produce identical label fragments.
+pub(crate) fn esc(name: &str) -> String {
+    name.replace('_', "__")
+}
+
+/// Peel a concrete function type into its argument types and result. The
+/// `what` text names the offending value in the internal-invariant message.
+pub fn peel_arrow(ty: &CoreType, span: Span, what: &str) -> Result<(Vec<CoreType>, CoreType), CoreError> {
+    let mut args = vec![];
+    let mut cur = ty.clone();
+    while let CoreType::Fun(f) = &cur {
+        args.push(f.arg.clone());
+        cur = f.res.clone();
+    }
+    if args.is_empty() {
+        return Err(CoreError::new(span, format!("internal: `{what}` is not a function type")));
+    }
+    Ok((args, cur))
+}
+
+/// The primitive TypeIds are fixed at 0..=11 (stable across runs; structural
+/// ids start after them). This table is the single source of that ordering:
+/// the mono interner seeds from it and [`TypeIndex::id_of`] resolves against
+/// it, so primitive identity cannot drift between passes.
+pub fn primitive_types() -> [CoreType; 12] {
+    [
+        CoreType::Int(IntTy::I8),
+        CoreType::Int(IntTy::I16),
+        CoreType::Int(IntTy::I32),
+        CoreType::Int(IntTy::U8),
+        CoreType::Int(IntTy::U16),
+        CoreType::Int(IntTy::U32),
+        CoreType::Char,
+        CoreType::Bool,
+        CoreType::Unit,
+        CoreType::String,
+        CoreType::Bytes,
+        CoreType::File,
+    ]
+}
+
+/// The fixed interned id of a primitive type, or `None` for shaped types.
+pub fn primitive_id(ty: &CoreType) -> Option<TypeId> {
+    primitive_types()
+        .into_iter()
+        .position(|candidate| same_primitive(&candidate, ty))
+        .map(|id| id as TypeId)
+}
+
+fn same_primitive(a: &CoreType, b: &CoreType) -> bool {
+    match (a, b) {
+        (CoreType::Int(x), CoreType::Int(y)) => x == y,
+        (CoreType::Char, CoreType::Char) => true,
+        (CoreType::Bool, CoreType::Bool) => true,
+        (CoreType::Unit, CoreType::Unit) => true,
+        (CoreType::String, CoreType::String) => true,
+        (CoreType::Bytes, CoreType::Bytes) => true,
+        (CoreType::File, CoreType::File) => true,
+        _ => false,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Bounded rendering / Debug (share-aware: every visit spends budget, so a
 // diagnostic never builds an unbounded string even on deep chain DAGs — the
@@ -504,9 +572,9 @@ fn describe_b(ty: &CoreType, b: &mut i64, seen: &mut HashSet<usize>) -> String {
         CoreType::File => spend("file", b),
         CoreType::Adt(def, args) => {
             if args.is_empty() {
-                return spend_name(&def.name, b);
+                return spend(&def.name, b);
             }
-            let mut out = spend_name(&def.name, b);
+            let mut out = spend(&def.name, b);
             out.push(' ');
             *b -= 1;
             for (i, a) in args.iter().enumerate() {
@@ -565,14 +633,10 @@ fn spend(s: &str, b: &mut i64) -> String {
     s.to_string()
 }
 
-fn spend_name(s: &str, b: &mut i64) -> String {
-    *b -= s.len() as i64;
-    s.to_string()
-}
-
 /// Structural-node pointer for visited-set caching (mirrors
-/// [`crate::types::UType::node_ptr`]).
-fn type_node_ptr(ty: &CoreType) -> Option<usize> {
+/// [`crate::types::UType::node_ptr`]). Shared by Core's share-aware walks and
+/// the mono interner so both use the same structural identity key.
+pub fn type_node_ptr(ty: &CoreType) -> Option<usize> {
     match ty {
         CoreType::Adt(_, args) => Some(Arc::as_ptr(args) as *const u8 as usize),
         CoreType::Tuple(items) => Some(Arc::as_ptr(items) as *const u8 as usize),
@@ -1033,22 +1097,8 @@ impl<'p> TypeIndex<'p> {
         if let Some(ptr) = type_node_ptr(ty) {
             return self.ptr_id.get(&ptr).copied();
         }
-        // Primitives: fixed ids 0..=11 (see `crate::mono`).
-        match ty {
-            CoreType::Int(IntTy::I8) => Some(0),
-            CoreType::Int(IntTy::I16) => Some(1),
-            CoreType::Int(IntTy::I32) => Some(2),
-            CoreType::Int(IntTy::U8) => Some(3),
-            CoreType::Int(IntTy::U16) => Some(4),
-            CoreType::Int(IntTy::U32) => Some(5),
-            CoreType::Char => Some(6),
-            CoreType::Bool => Some(7),
-            CoreType::Unit => Some(8),
-            CoreType::String => Some(9),
-            CoreType::Bytes => Some(10),
-            CoreType::File => Some(11),
-            _ => None,
-        }
+        // Primitives: the fixed ids 0..=11 owned by `crate::core`.
+        primitive_id(ty)
     }
 
     /// The ADT instance of an instantiated ADT type (structural match: the

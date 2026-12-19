@@ -36,6 +36,29 @@ use crate::lexer::{LexError, Tok};
 use crate::layout::LayoutError;
 use crate::span::Lines;
 
+/// Stack size for every ml8 worker thread (frontend, middle end, emitter and
+/// CLI). The passes recurse per AST/Core nesting level; 32 MiB keeps accepted
+/// programs safe in debug builds (DESIGN-BRIEF §3.7, IMPLEMENTATION-PLAN M1/M3).
+pub const WORKER_STACK_SIZE: usize = 32 * 1024 * 1024;
+
+/// Run `work` on a scoped large-stack worker and propagate its result (and any
+/// panic) to the caller. `stage` names the worker in the spawn-failure message
+/// (for example `"typechecker"`, `"emit"`).
+pub fn on_worker<T, F>(stage: &'static str, work: F) -> T
+where
+    T: Send,
+    F: FnOnce() -> T + Send,
+{
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .stack_size(WORKER_STACK_SIZE)
+            .spawn_scoped(s, work)
+            .expect(&format!("spawn ml8 {stage} thread"))
+            .join()
+            .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+    })
+}
+
 /// The full M3 pipeline: typed program → monomorphized Core
 /// ([`mono::lower_to_core`]) → closure conversion / arity analysis /
 /// tail-call marks + ABI metadata ([`closure::closure_convert`]) → RC

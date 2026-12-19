@@ -187,8 +187,7 @@ pub fn eq_plan(
     match ty {
         CoreType::Int(_) | CoreType::Char | CoreType::Bool | CoreType::Unit => Ok(EqPlan::Scalar),
         CoreType::String | CoreType::Bytes => Ok(EqPlan::Seq),
-        CoreType::Fun(_) | CoreType::File => Err(CoreError::new(
-            Span::default(),
+        CoreType::Fun(_) | CoreType::File => Err(CoreError::internal(
             "internal: equality reached the RC pass on a function/file type — equality-safety should have rejected it",
         )),
         CoreType::Tuple(items) => {
@@ -200,7 +199,7 @@ pub fn eq_plan(
         }
         CoreType::Adt(def, _) => {
             let inst = idx.adt_inst(ty).ok_or_else(|| {
-                CoreError::new(Span::default(), format!("internal: ADT instance of `{}` not registered", def.name))
+                CoreError::internal(format!("internal: ADT instance of `{}` not registered", def.name))
             })?;
             let adt = &prog.adts[inst as usize];
             // List shapes iterate the spine (never per-element recursion).
@@ -1388,14 +1387,7 @@ impl RcCtx {
 /// ceiling check ([`crate::core::check_layout_ceilings`]) reject over-deep /
 /// over-wide input with clean diagnostics (module docs, "Stack discipline").
 pub fn rc_pass(prog: CoreProgram) -> Result<CoreProgram, CoreError> {
-    std::thread::scope(|s| {
-        std::thread::Builder::new()
-            .stack_size(crate::infer::TYPECHECK_STACK_SIZE)
-            .spawn_scoped(s, move || rc_inner(prog))
-            .expect("spawn ml8 RC thread")
-            .join()
-            .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
-    })
+    crate::on_worker("RC", move || rc_inner(prog))
 }
 
 fn rc_inner(prog: CoreProgram) -> Result<CoreProgram, CoreError> {

@@ -2113,9 +2113,9 @@ impl<'p> Emitter<'p> {
         self.emit_sign_bit(a, 1);
         self.emit_sign_bit(b, 2);
         // aa = sa ? −a : a.
-        self.emit_cond_negate(a, 1, 3, 4);
+        self.emit_cond_negate(a, 1, 3);
         // bb = sb ? −b : b.
-        self.emit_cond_negate(b, 2, 5 - 1, 5 - 0);
+        self.emit_cond_negate(b, 2, 4);
         // q = udiv16(aa, bb).
         self.rcall("ml8_udiv16", &[(3, 1), (4, 1)]);
         self.store_ft_slot(5); // qs = q_mag
@@ -2185,9 +2185,9 @@ impl<'p> Emitter<'p> {
     }
 
     /// dst pair = sign ? −src pair : src pair (the sign bit lives in `sgn`).
-    fn emit_cond_negate(&mut self, sm: u16, sgn: u16, dm: u16, dl: u16) {
-        // NOTE: for 16-bit values sm is the single source slot and dm/dl
-        // collapse — callers pass (slot, sgn, dst, dst).
+    fn emit_cond_negate(&mut self, sm: u16, sgn: u16, dm: u16) {
+        // NOTE: for 16-bit values sm is the single source slot and dm is the
+        // single destination slot.
         let l_yes = self.fresh();
         self.il(2, format!("\tpick\tde,{}", sgn));
         self.il(1, "\tld\tt,e");
@@ -2204,7 +2204,6 @@ impl<'p> Emitter<'p> {
         self.il(1, "\tneg\tft");
         self.store_ft_slot(dm);
         self.label(j);
-        let _ = dl;
     }
 
     // -- 32-bit division ----------------------------------------------------------------------
@@ -2469,21 +2468,11 @@ impl<'p> Emitter<'p> {
         Ok(())
     }
 
-    /// The 32-bit sign bit = bit 31 = bit 7 of the MSW's high byte.
+    /// The 32-bit sign bit = bit 31 = bit 7 of the MSW's high byte. The MSW
+    /// is an ordinary 16-bit slot here, so the 16-bit emitter is the whole
+    /// story (F-as-data hygiene included).
     fn emit_sign_bit32(&mut self, msw: u16, dst: u16) {
-        self.il(2, format!("\tpick\tde,{}", msw));
-        self.il(1, "\tld\tft,de");
-        self.il(1, "\tld\tt,f");
-        self.il(2, "\tand\tt,$80");
-        self.il(2, "\tcmp\tt,$00");
-        self.il(2, "\tld\tt,$00");
-        let l_z = self.fresh();
-        self.jump(Jump::Jcc("eq".into(), l_z.clone()));
-        self.il(2, "\tld\tt,$01");
-        self.label(l_z);
-        // F-as-data hygiene (see emit_sign_bit): the slot holds exactly 0/1.
-        self.il(2, "\tld\tf,$00");
-        self.store_ft_slot(dst);
+        self.emit_sign_bit(msw, dst);
     }
 
     /// 32-bit conditional negate (the sign bit in slot `sgn`).

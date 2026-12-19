@@ -278,9 +278,7 @@ impl<'p> Emitter<'p> {
     /// Ensure a family is in the emission queue (idempotent; used by the
     /// hand-emitted destructors that release typed children).
     fn ensure_family_collected(&mut self, fam: &Family) {
-        if self.needs.family_seen.insert(fam.clone()) {
-            self.needs.families.push(fam.clone());
-        }
+        self.needs.families.insert(fam.clone());
     }
 
     /// Tag-dispatched destructor: read the tag, release exactly the matching
@@ -558,8 +556,7 @@ impl<'p> Emitter<'p> {
                 // The structural plan for `inst` appears elsewhere in the tree
                 // (the re-entry happened inside its own construction); record
                 // the reference so the emission order is deterministic.
-                if self.needs.eq_instance_seen.insert(*inst) {
-                    self.needs.eq_instances.push(*inst);
+                if self.needs.eq_instances.insert(*inst) {
                     self.needs.eq_instance_plan.insert(*inst, EqPlan::Impossible);
                 }
             }
@@ -569,9 +566,7 @@ impl<'p> Emitter<'p> {
     }
 
     fn note_instance_plan(&mut self, inst: u32, plan: EqPlan) {
-        if self.needs.eq_instance_seen.insert(inst) {
-            self.needs.eq_instances.push(inst);
-        }
+        self.needs.eq_instances.insert(inst);
         if matches!(plan, EqPlan::Recursive { .. }) {
             // A bare reference: record it only when nothing else did — the
             // structural plan (from another node's tree) supplies the body.

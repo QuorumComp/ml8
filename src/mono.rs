@@ -118,11 +118,12 @@ use crate::core::{
     CoreLogicOp, CoreOrdered, CoreOrdOp, CoreParam, CoreProgram, CoreProject, CoreScalar,
     CoreStatic, CoreStaticData, CoreStep, CoreType, CoreTypeEntry, CtorLayout, ExternId, FnId,
     GlobalId, IntTy, LocalId, MANGLE_CAP, MAX_PAYLOAD_SIZE, RcTables, StaticId, TailMark, TypeId,
-    describe_type, field_layouts, is_eq_safe, is_ordered, static_field_shape,
+    describe_type, esc, field_layouts, is_eq_safe, is_ordered, primitive_id, primitive_types,
+    static_field_shape, type_node_ptr,
 };
 use crate::infer::{
     Callee, RefTarget, TypedArm, TypedBinding, TypedDecl, TypedE, TypedExpr, TypedIf, TypedPat,
-    TypedProgram, TPat, TYPECHECK_STACK_SIZE,
+    TypedProgram, TPat,
 };
 use crate::span::Span;
 use crate::types::{AdtDef, ConstraintKind, CtorInfo, Prim, RefKind, Scheme, SchField, UType};
@@ -130,13 +131,6 @@ use crate::types::{AdtDef, ConstraintKind, CtorInfo, Prim, RefKind, Scheme, SchF
 // ---------------------------------------------------------------------------
 // Mangling helpers (pure)
 // ---------------------------------------------------------------------------
-
-/// Escape an identifier fragment for mangling: `_` → `__` (source identifiers
-/// are ASCII, so the escape is unambiguous and keeps mangled labels inside
-/// the ASMotor symbol charset `[A-Za-z0-9_]`).
-fn esc(name: &str) -> String {
-    name.replace('_', "__")
-}
 
 /// Constructor-name fragment for static labels: the surface operators `[]`
 /// and `::` mangle to `nil`/`cons`; everything else is escaped.
@@ -199,21 +193,8 @@ impl Fnv {
 // The type interner
 // ---------------------------------------------------------------------------
 
-// Fixed ids for the primitive shapes (stable across runs; structural ids
-// start after them).
-const PRIM_I8: TypeId = 0;
-const PRIM_I16: TypeId = 1;
-const PRIM_I32: TypeId = 2;
-const PRIM_U8: TypeId = 3;
-const PRIM_U16: TypeId = 4;
-const PRIM_U32: TypeId = 5;
-const PRIM_CHAR: TypeId = 6;
-const PRIM_BOOL: TypeId = 7;
-const PRIM_UNIT: TypeId = 8;
-const PRIM_STRING: TypeId = 9;
-const PRIM_BYTES: TypeId = 10;
-const PRIM_FILE: TypeId = 11;
-
+// Primitive TypeIds (0..=11) are owned by `crate::core::primitive_types`;
+// this module only converts frontend primitives into their Core shapes.
 fn prim_core(p: Prim) -> CoreType {
     match p {
         Prim::I8 => CoreType::Int(IntTy::I8),
@@ -231,24 +212,6 @@ fn prim_core(p: Prim) -> CoreType {
     }
 }
 
-fn prim_id(ty: &CoreType) -> Option<TypeId> {
-    match ty {
-        CoreType::Int(IntTy::I8) => Some(PRIM_I8),
-        CoreType::Int(IntTy::I16) => Some(PRIM_I16),
-        CoreType::Int(IntTy::I32) => Some(PRIM_I32),
-        CoreType::Int(IntTy::U8) => Some(PRIM_U8),
-        CoreType::Int(IntTy::U16) => Some(PRIM_U16),
-        CoreType::Int(IntTy::U32) => Some(PRIM_U32),
-        CoreType::Char => Some(PRIM_CHAR),
-        CoreType::Bool => Some(PRIM_BOOL),
-        CoreType::Unit => Some(PRIM_UNIT),
-        CoreType::String => Some(PRIM_STRING),
-        CoreType::Bytes => Some(PRIM_BYTES),
-        CoreType::File => Some(PRIM_FILE),
-        _ => None,
-    }
-}
-
 /// Structural interner: pointer identity = structural identity. Children are
 /// interned bottom-up, so a node's key is `(kind, adt def ptr, child type
 /// ids)` — two structurally equal nodes always collide on the key and share
@@ -260,48 +223,14 @@ struct Interner {
     ptr_id: HashMap<usize, TypeId>,
 }
 
-fn node_ptr(ty: &CoreType) -> Option<usize> {
-    match ty {
-        CoreType::Adt(_, args) => Some(Arc::as_ptr(args) as *const u8 as usize),
-        CoreType::Tuple(items) => Some(Arc::as_ptr(items) as *const u8 as usize),
-        CoreType::Fun(f) => Some(Arc::as_ptr(f) as *const u8 as usize),
-        _ => None,
-    }
-}
-
 impl Interner {
     fn new() -> Interner {
         let mut entries = Vec::with_capacity(12);
-        for p in [
-            Prim::I8,
-            Prim::I16,
-            Prim::I32,
-            Prim::U8,
-            Prim::U16,
-            Prim::U32,
-            Prim::Char,
-            Prim::Bool,
-            Prim::Unit,
-            Prim::String,
-            Prim::Bytes,
-            Prim::File,
-        ] {
-            let ty = prim_core(p);
+        for (id, ty) in primitive_types().into_iter().enumerate() {
+            // The seed byte is the fixed primitive id itself: deterministic
+            // across runs and identical to the previous per-primitive match.
             let mut h = Fnv::new();
-            h.byte(match p {
-                Prim::I8 => 0,
-                Prim::I16 => 1,
-                Prim::I32 => 2,
-                Prim::U8 => 3,
-                Prim::U16 => 4,
-                Prim::U32 => 5,
-                Prim::Char => 6,
-                Prim::Bool => 7,
-                Prim::Unit => 8,
-                Prim::String => 9,
-                Prim::Bytes => 10,
-                Prim::File => 11,
-            });
+            h.byte(id as u8);
             let fp = h.finish();
             let mangle = ty.simple_name();
             entries.push(CoreTypeEntry {
@@ -311,7 +240,7 @@ impl Interner {
                 fingerprint: fp,
             });
         }
-        debug_assert_eq!(entries.len() as TypeId, PRIM_FILE + 1);
+        debug_assert_eq!(entries.len(), primitive_types().len());
         Interner { entries, by_key: HashMap::new(), ptr_id: HashMap::new() }
     }
 
@@ -319,7 +248,7 @@ impl Interner {
     /// conversion walks bottom-up). Returns the canonical type (children
     /// Arc-shared — never a deep clone).
     fn intern(&mut self, ty: CoreType) -> CoreType {
-        if prim_id(&ty).is_some() {
+        if primitive_id(&ty).is_some() {
             return ty;
         }
         let (kind, adt_ptr, child_ids, head, child_fps) = match &ty {
@@ -385,7 +314,7 @@ impl Interner {
             format!("{}_d{:016x}", &candidate[..cut], fp)
         };
         let id = self.entries.len() as TypeId;
-        if let Some(ptr) = node_ptr(&ty) {
+        if let Some(ptr) = type_node_ptr(&ty) {
             self.ptr_id.insert(ptr, id);
         }
         self.entries.push(CoreTypeEntry { id, ty: ty.clone(), mangle, fingerprint: fp });
@@ -395,10 +324,10 @@ impl Interner {
 
     /// The interned id of a type (must have passed through [`Interner::intern`]).
     fn id_of(&self, ty: &CoreType) -> TypeId {
-        if let Some(id) = prim_id(ty) {
+        if let Some(id) = primitive_id(ty) {
             return id;
         }
-        let ptr = node_ptr(ty).expect("structural type has a node pointer");
+        let ptr = type_node_ptr(ty).expect("structural type has a node pointer");
         *self.ptr_id.get(&ptr).expect("type not interned")
     }
 
@@ -517,7 +446,7 @@ impl LowerEnv {
     }
     fn get(&self, slot: u32) -> Result<SlotInfo, CoreError> {
         self.slots.get(&slot).cloned().ok_or_else(|| {
-            CoreError::new(Span::default(), format!("internal: local slot {slot} referenced unbound"))
+            CoreError::internal(format!("internal: local slot {slot} referenced unbound"))
         })
     }
     /// Every bound polymorphic slot except `skip`, in deterministic slot-id
@@ -561,7 +490,7 @@ enum WorkItem {
 
 type Sigma = HashMap<u32, CoreType>;
 
-pub struct MonoCtx<'p> {
+pub(crate) struct MonoCtx<'p> {
     prog: &'p TypedProgram,
     interner: Interner,
     // -- output tables (creation order; ids are indices) -------------------
@@ -734,14 +663,7 @@ impl<'p> MonoCtx<'p> {
 /// docs, "Stack discipline") — the same pattern as
 /// [`crate::infer::typecheck_program`].
 pub fn lower_to_core(prog: &TypedProgram) -> Result<CoreProgram, CoreError> {
-    std::thread::scope(|s| {
-        std::thread::Builder::new()
-            .stack_size(TYPECHECK_STACK_SIZE)
-            .spawn_scoped(s, move || lower_inner(prog))
-            .expect("spawn ml8 monomorphization thread")
-            .join()
-            .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
-    })
+    crate::on_worker("monomorphization", move || lower_inner(prog))
 }
 
 fn lower_inner(prog: &TypedProgram) -> Result<CoreProgram, CoreError> {
@@ -857,11 +779,11 @@ impl<'p> MonoCtx<'p> {
             .iter()
             .position(|t| t.name == "main")
             .map(|i| i as u32)
-            .ok_or_else(|| CoreError::new(Span::default(), "internal: missing entry point `main`"))?;
+            .ok_or_else(|| CoreError::internal("internal: missing entry point `main`"))?;
         let info = self
             .top_info[main_id as usize]
             .clone()
-            .ok_or_else(|| CoreError::new(Span::default(), "internal: `main` has no declaration info"))?;
+            .ok_or_else(|| CoreError::internal("internal: `main` has no declaration info"))?;
         let entry_ty = UType::fun(UType::Prim(Prim::Unit), UType::Prim(Prim::Unit));
         let inst = self.ensure_top_instance(main_id, &entry_ty, info.span)?;
         self.entry = Some(match inst {

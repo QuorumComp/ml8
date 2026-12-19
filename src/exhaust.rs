@@ -229,6 +229,10 @@ fn first_gap(typer: &mut Typer, cols: &[UType], rows: Vec<Vec<NP>>) -> Option<St
             infinite_gap(typer, rest, &rows)
         }
         UType::Var(v) => {
+            // Intentional `if_same_then_else` shape: an integer-kind variable
+            // and an ordinary variable covered by a catch-all arm both route to
+            // the same infinite-domain handler, but the two guards express
+            // different coverage rules — keep them separate for readability.
             if typer.kind_of(*v) == VarKind::Int {
                 infinite_gap(typer, rest, &rows)
             } else if rows.iter().any(|r| matches!(r[0], NP::CatchAll)) {
@@ -277,11 +281,7 @@ fn first_gap(typer: &mut Typer, cols: &[UType], rows: Vec<Vec<NP>>) -> Option<St
                     }
                 }
                 if sub.is_empty() {
-                    return Some(if ctor.is_nullary() {
-                        format!("the `{}` case", ctor.name)
-                    } else {
-                        format!("the `{}` case", ctor.name)
-                    });
+                    return Some(format!("the `{}` case", ctor.name));
                 }
                 if let Some(g) = first_gap(typer, &newcols, sub) {
                     return Some(format!("the `{}` case: {g}", ctor.name));

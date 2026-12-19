@@ -2,7 +2,8 @@
 name = "ml8"
 version = "0.1.0"
 edition = "2021"
-description = "ml8 — a statically typed ML-family language for the RC800 (frontend + typechecker, milestones M1–M2)"
+rust-version = "1.100"
+description = "ml8 — a statically typed ML-family language and compiler for the RC800"
 
 [lib]
 name = "ml8"

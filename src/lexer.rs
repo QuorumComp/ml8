@@ -247,7 +247,7 @@ impl<'src> Lexer<'src> {
     }
 
     fn bump(&mut self) -> char {
-        let c = self.peek().unwrap();
+        let c = self.peek().expect("internal: lexer only bumps at a known character");
         self.i += c.len_utf8();
         c
     }
@@ -287,7 +287,7 @@ impl<'src> Lexer<'src> {
                             depth += 1;
                             self.i += 2;
                         } else {
-                            let c = rest.chars().next().unwrap();
+                            let c = rest.chars().next().expect("internal: comment scan stops at end of source");
                             self.i += c.len_utf8();
                         }
                     }

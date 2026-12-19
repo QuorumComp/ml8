@@ -141,7 +141,7 @@ use std::collections::{HashMap, HashSet};
 use crate::core::{
     AdtInstId, BuiltinId, CoreArm, CoreCallee, CoreError, CoreExpr, CoreFn, CoreFnAbi, CoreFnKind,
     CoreFnShape, CoreParam, CoreProgram, CoreProject, CoreStep, CoreType, ExternId, FnId, IntTy,
-    LocalId, TailMark, TypeIndex,
+    LocalId, TailMark, TypeIndex, esc, peel_arrow,
 };
 
 use crate::span::Span;
@@ -221,11 +221,6 @@ impl PrefixInfo {
     }
 }
 
-/// Escape an identifier fragment for mangling (mirror of `crate::mono`).
-fn esc(name: &str) -> String {
-    name.replace('_', "__")
-}
-
 /// Cells an argument of this type occupies on the DE frame (32-bit takes
 /// two cells, brief §3.6).
 fn arg_cells(ty: &CoreType) -> u16 {
@@ -233,20 +228,6 @@ fn arg_cells(ty: &CoreType) -> u16 {
         CoreType::Int(IntTy::I32) | CoreType::Int(IntTy::U32) => 2,
         _ => 1,
     }
-}
-
-/// Peel a concrete function type into its argument types and result.
-fn peel_arrow_tys(ty: &CoreType, span: Span, what: &str) -> Result<(Vec<CoreType>, CoreType), CoreError> {
-    let mut args = vec![];
-    let mut cur = ty.clone();
-    while let CoreType::Fun(f) = &cur {
-        args.push(f.arg.clone());
-        cur = f.res.clone();
-    }
-    if args.is_empty() {
-        return Err(CoreError::new(span, format!("internal: `{what}` is not a function type")));
-    }
-    Ok((args, cur))
 }
 
 /// Fold `tyargs` into a right-associated function type ending at `ret`.
@@ -646,12 +627,12 @@ impl Ctx {
             }
             Target::Builtin(bid) => {
                 let b = &self.prog.builtins[bid as usize];
-                let (args, _) = peel_arrow_tys(&b.ty, b.span, &format!("builtin `{}`", b.label))?;
+                let (args, _) = peel_arrow(&b.ty, b.span, &format!("builtin `{}`", b.label))?;
                 Ok((0, args.len()))
             }
             Target::Extern(eid) => {
                 let x = &self.prog.externs[eid as usize];
-                let (args, _) = peel_arrow_tys(&x.ty, x.span, &format!("extern `{}`", x.name))?;
+                let (args, _) = peel_arrow(&x.ty, x.span, &format!("extern `{}`", x.name))?;
                 Ok((0, args.len()))
             }
         }
@@ -695,11 +676,11 @@ impl Ctx {
             }
             Target::Builtin(bid) => {
                 let b = &self.prog.builtins[bid as usize];
-                peel_arrow_tys(&b.ty, span, &format!("builtin `{}`", b.label))
+                peel_arrow(&b.ty, span, &format!("builtin `{}`", b.label))
             }
             Target::Extern(eid) => {
                 let x = &self.prog.externs[eid as usize];
-                peel_arrow_tys(&x.ty, span, &format!("extern `{}`", x.name))
+                peel_arrow(&x.ty, span, &format!("extern `{}`", x.name))
             }
         }
     }
@@ -1641,7 +1622,7 @@ impl Ctx {
         };
         let (all_tys, _) = self
             .target_signature(si.target, Span::default())
-            .map_err(|e| CoreError::new(Span::default(), e.msg))?;
+            .map_err(|e| CoreError::internal(e.msg))?;
         let mut cap_tys: Vec<(String, CoreType)> = Vec::with_capacity(si.m + si.p);
         if let Target::Func(tfid) = si.target {
             if let Some(pfx) = self.prefix.get(&tfid) {
@@ -1660,15 +1641,12 @@ impl Ctx {
             // F9: overflow-safe ceiling check — capture offsets are u16 and
             // the record payload must fit the block format.
             if offset + size as u32 > crate::core::MAX_PAYLOAD_SIZE {
-                return Err(CoreError::new(
-                    Span::default(),
-                    format!(
-                        "closure record for `{}` exceeds the {MAX}-byte block format ceiling (packed captures would be {} bytes)",
-                        self.prog.functions[fid as usize].label,
-                        offset + size as u32,
-                        MAX = crate::core::MAX_PAYLOAD_SIZE,
-                    ),
-                ));
+                return Err(CoreError::internal(format!(
+                    "closure record for `{}` exceeds the {MAX}-byte block format ceiling (packed captures would be {} bytes)",
+                    self.prog.functions[fid as usize].label,
+                    offset + size as u32,
+                    MAX = crate::core::MAX_PAYLOAD_SIZE,
+                )));
             }
             out.push(crate::core::CoreCapture {
                 name: format!("{name}_{i}"),
@@ -1742,14 +1720,7 @@ pub(crate) fn collect_abi_facts(e: &CoreExpr, facts: &mut AbiFacts) {
 /// positioned diagnostic before any transformation (module docs, "Stack
 /// discipline").
 pub fn closure_convert(prog: CoreProgram) -> Result<CoreProgram, CoreError> {
-    std::thread::scope(|s| {
-        std::thread::Builder::new()
-            .stack_size(crate::infer::TYPECHECK_STACK_SIZE)
-            .spawn_scoped(s, move || closure_inner(prog))
-            .expect("spawn ml8 closure-conversion thread")
-            .join()
-            .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
-    })
+    crate::on_worker("closure-conversion", move || closure_inner(prog))
 }
 
 fn closure_inner(prog: CoreProgram) -> Result<CoreProgram, CoreError> {

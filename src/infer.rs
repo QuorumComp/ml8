@@ -487,14 +487,6 @@ struct StdlibCtx {
     lines: Lines,
 }
 
-/// Stack size for the typechecker worker thread (F1): the M2 passes recurse
-/// once per AST nesting level — accepted programs have depth ≤ 256 (the
-/// ratified budget, brief §3.7) — and debug-build frames are large; 32 MiB
-/// keeps every accepted program safe in any profile. M3/M4 passes may rely
-/// on the same budget (documented on [`TypedProgram`]) or spawn their own
-/// large-stack workers.
-pub const TYPECHECK_STACK_SIZE: usize = 32 * 1024 * 1024;
-
 /// Typecheck a parsed program: name resolution, HM inference with
 /// defaulting/constraints/exhaustiveness. The first error wins (matching the
 /// M1 frontend's report-first-error policy); warnings and leftover
@@ -505,14 +497,7 @@ pub const TYPECHECK_STACK_SIZE: usize = 32 * 1024 * 1024;
 /// result are unchanged.
 pub fn typecheck_program(program: &[Decl]) -> Result<TypedProgram, TypeError> {
     let owned: Vec<Decl> = program.to_vec();
-    std::thread::scope(|s| {
-        std::thread::Builder::new()
-            .stack_size(TYPECHECK_STACK_SIZE)
-            .spawn_scoped(s, move || typecheck_program_inner(&owned))
-            .expect("spawn ml8 typechecker thread")
-            .join()
-            .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
-    })
+    crate::on_worker("typechecker", move || typecheck_program_inner(&owned))
 }
 
 fn typecheck_program_inner(program: &[Decl]) -> Result<TypedProgram, TypeError> {
@@ -537,18 +522,7 @@ fn typecheck_program_inner(program: &[Decl]) -> Result<TypedProgram, TypeError> 
     // The main check may have transferred scheme constraints — finalise those
     // (no owning declaration: `decl_idx = None`, F6).
     inf.finalize_decl(None)?;
-    // Finalise the typed AST for handoff: deeply resolve every node type so
-    // M3 sees concrete types (integer kinds defaulted/unified away; only
-    // genuinely free, scheme-quantified variables remain as variable ids).
-    inf.resolve_typed(&mut decls);
-    let typer = std::mem::replace(&mut inf.typer, Typer::new());
-    Ok(TypedProgram {
-        decls,
-        top_values: std::mem::take(&mut inf.top_values),
-        warnings: std::mem::take(&mut inf.warnings),
-        residual_constraints: std::mem::take(&mut inf.residuals),
-        typer,
-    })
+    Ok(inf.finish_program(decls))
 }
 
 // ---------------------------------------------------------------------------
@@ -572,14 +546,7 @@ fn typecheck_program_inner(program: &[Decl]) -> Result<TypedProgram, TypeError> 
 /// [`typecheck_program`].
 pub fn typecheck_combined(user_program: &[Decl], require_main: bool) -> Result<TypedProgram, TypeError> {
     let owned: Vec<Decl> = user_program.to_vec();
-    std::thread::scope(|s| {
-        std::thread::Builder::new()
-            .stack_size(TYPECHECK_STACK_SIZE)
-            .spawn_scoped(s, move || typecheck_combined_inner(&owned, require_main))
-            .expect("spawn ml8 typechecker thread")
-            .join()
-            .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
-    })
+    crate::on_worker("typechecker", move || typecheck_combined_inner(&owned, require_main))
 }
 
 fn typecheck_combined_inner(user_program: &[Decl], require_main: bool) -> Result<TypedProgram, TypeError> {
@@ -647,18 +614,29 @@ fn typecheck_combined_inner(user_program: &[Decl], require_main: bool) -> Result
         inf.check_main()?;
     }
     inf.finalize_decl(None)?;
-    inf.resolve_typed(&mut decls);
-    let typer = std::mem::replace(&mut inf.typer, Typer::new());
-    Ok(TypedProgram {
-        decls,
-        top_values: std::mem::take(&mut inf.top_values),
-        warnings: std::mem::take(&mut inf.warnings),
-        residual_constraints: std::mem::take(&mut inf.residuals),
-        typer,
-    })
+    Ok(inf.finish_program(decls))
 }
 
 impl Infer {
+    /// Shared handoff tail for both typecheck entry points: resolve the typed
+    /// AST for M3, retain the typer for on-demand rendering, and package the
+    /// program. Declaration checking/verification has already happened by the
+    /// time this runs, so the tail is identical on both paths.
+    fn finish_program(&mut self, mut decls: Vec<TypedDecl>) -> TypedProgram {
+        // Deeply resolve every node type so M3 sees concrete types (integer
+        // kinds defaulted/unified away; only genuinely free, scheme-quantified
+        // variables remain as variable ids).
+        self.resolve_typed(&mut decls);
+        let typer = std::mem::replace(&mut self.typer, Typer::new());
+        TypedProgram {
+            decls,
+            top_values: std::mem::take(&mut self.top_values),
+            warnings: std::mem::take(&mut self.warnings),
+            residual_constraints: std::mem::take(&mut self.residuals),
+            typer,
+        }
+    }
+
     // -- declarations ----------------------------------------------------------
 
     /// M5: load one stdlib file — parse the embedded source, check its
@@ -1531,7 +1509,7 @@ impl Infer {
             }
             typed_arms.push(TypedArm { pat: typed_pats[i].clone(), body: b, span: arm.span() });
         }
-        let ty = body_ty.unwrap();
+        let ty = body_ty.expect("match was checked non-empty, so the first arm set the shared body type");
         Ok(self.mk(TypedExpr::Match { scrutinee: Box::new(scr), arms: typed_arms, span }, ty))
     }
 
