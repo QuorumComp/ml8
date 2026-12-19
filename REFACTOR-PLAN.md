@@ -1,6 +1,6 @@
 # REFACTOR PLAN — ml8 structural/code-health campaign
 
-**Status:** Stage A (plan + F1 pin/policy + Batch 0 + Batch 1), Batch 2 (emit/runtime split, commit `d83f8a6`), Batch 3 (mono split, commit `d5861f7`), Batch 4 (infer split) and Batch 5 (closure + rc splits) are implemented, accepted by the independent Reviewer on 2026-12-19, and committed inside `ml8`. Remaining sequencing per the batch-order table below: F (Batch 6, unify + types splits) next, then G; each batch starts only after the previous one has Reviewer sign-off and its commit.
+**Status:** Stage A (plan + F1 pin/policy + Batch 0 + Batch 1), Batch 2 (emit/runtime split, commit `d83f8a6`), Batch 3 (mono split, commit `d5861f7`), Batch 4 (infer split), Batch 5 (closure + rc splits) and Batch 6 (unify + types splits) are implemented, accepted by the independent Reviewer on 2026-12-19, and committed inside `ml8`. Remaining sequencing per the batch-order table below: G (Batch F2, Clippy cleanup + lint gate) next; each batch starts only after the previous one has Reviewer sign-off and its commit.
 **Baseline:** ml8 `90fac6a` (tree clean at assignment); v1 acceptance record remains in `IMPLEMENTATION-PLAN.md`.
 
 | Stage | Batch | State (2026-12-19) |
@@ -10,8 +10,8 @@
 | C | Batch 3 — mono split | done — Reviewer-accepted 2026-12-19, committed |
 | D | Batch 4 — infer split | done — Reviewer-accepted 2026-12-19, committed |
 | E | Batch 5 — closure + rc splits | done — Reviewer-accepted 2026-12-19, committed |
-| F | Batch 6 — unify + types splits | next |
-| G | Batch F2 — Clippy cleanup + lint gate | pending |
+| F | Batch 6 — unify + types splits | done — Reviewer-accepted 2026-12-19, committed |
+| G | Batch F2 — Clippy cleanup + lint gate | next |
 **Authority:** this file stages the refactor campaign only. `DESIGN-BRIEF.md` remains the language/ABI contract and `IMPLEMENTATION-PLAN.md` remains the milestone record.
 
 ## Goal and non-negotiables
@@ -163,6 +163,18 @@ Split `src/unify.rs` into `unify/{mod,resolve,preds,render}.rs`. Split
 transcribed DESIGN-BRIEF §5 signature tables and environment/namespace setup
 into the prelude module. Re-export the current paths so consumers and tests
 remain unchanged.
+
+Batch 6 review notes (2026-12-19): accepted. Seam map as delivered:
+`unify/mod.rs` (Typer, union-find, constraints, `pub use render::RENDER_CAP`),
+`unify/resolve.rs` (resolution + defaulting), `unify/preds.rs`
+(equality-safe/ordered predicates), `unify/render.rs` (capped rendering);
+`types/mod.rs` (UType/scheme/env representation) plus `types/prelude.rs`.
+INFO-1: the transcribed DESIGN-BRIEF §5 signature tables and the
+environment/namespace setup moved with the prelude section into
+`types/prelude.rs` (`mod prelude` + `pub use prelude::*`, so the old
+`types::*` paths stay valid); INFO-2: the defaulting walk (`Typer::default_walk`)
+lives in `unify/resolve.rs` with the rest of the defaulting logic, not in
+`mod.rs`. The 13 pre-existing doc-link warnings are carried to Batch F2.
 
 ## Batch F2 — Clippy cleanup and lint gate
 
