@@ -1,0 +1,54 @@
+(* shapes.ml8 — a complete small ml8 program: an algebraic data type,
+   exhaustive pattern matching, a polymorphic helper, layout blocks,
+   stdlib combinators and a mutable global counter. *)
+
+type shape = Point | Rect of i8 * i8 | Circle of i8
+
+(* The area of one shape — every constructor is covered, so the match
+   is exhaustive. Multi-field constructors apply tuple-style, single-
+   field ones take their argument directly. *)
+let area s =
+    match s with
+    | Point -> 0
+    | Rect (w, h) -> w * h
+    | Circle r -> r * r * 3
+
+(* A polymorphic helper: d when the option is None, else the payload.
+   The 'a type variables make it work at every element type. *)
+let default_to (d : 'a) (o : option 'a) =
+    match o with
+    | Some x -> x
+    | None -> d
+
+(* The second shape's area, using the stdlib List/Option combinators —
+   List.nth gives an option, Option.map applies area inside it, and
+   default_to turns the result into a plain i8. *)
+let second_area (ss : list shape) =
+    default_to 0 (Option.map area (List.nth ss 1))
+
+(* How many shapes have been reported — a mutable global. The type
+   annotation on `let mutable` is required. *)
+let mutable reported : u16 = 0
+
+(* Report one shape: bump the counter, then print. A multi-statement
+   sequence lives inside parentheses (a `;` may not end a block line —
+   see §7.4/§8 of LANGUAGE.md). *)
+let report s =
+    let a = area s in
+    (reported <- reported + 1;
+     Print.string "area = ";
+     Print.i8 a;
+     Print.newline ())
+
+let main : unit -> unit = fun () ->
+    let shapes = [Rect (3, 4); Circle 2; Point] in
+    let _all = List.map report shapes in
+    (Print.string "total = ";
+     Print.i8 (List.fold_left (fun acc s -> acc + area s) 0 shapes);
+     Print.newline ();
+     Print.string "second = ";
+     Print.i8 (second_area shapes);
+     Print.newline ();
+     Print.string "reported = ";
+     Print.u16 reported;
+     Print.newline ())
