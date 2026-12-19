@@ -1,0 +1,18 @@
+(* tail_accept.ml8 — brief §6 item 5: a self-tail loop over 20,000
+   iterations, far beyond the 256-cell DE ring (§7). Tail calls consume zero
+   ring (STOW-in-place + LCR advance, zero drift per iteration — the golden
+   emitted-asm check in tests/emit.rs pins the shape for this very program),
+   so completion IS the O(1)-stack witness: any per-iteration SP drift would
+   trip the kernel stack-overflow fault long before iteration 20,000.
+
+   Expected exact console line (harness-pinned; tools/acceptance.py):
+       TAIL=20000                                                             *)
+
+let rec walk (n : u16) (acc : u16) =
+    if n = 0 then acc else walk (n - 1) (acc + 1)
+
+let main = fun () ->
+    let r = walk 20000 0 in
+    (Print.string "TAIL=";
+     Print.u16 r;
+     Print.newline ())

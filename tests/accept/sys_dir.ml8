@@ -1,0 +1,40 @@
+(* sys_dir.ml8 — brief §6 acceptance criterion 2 (systems milestone), the
+   DIRECTORY half: a utility taking a path from the command line, listing
+   the directory and printing the result (see sys_file.ml8 for why the two
+   halves are separate programs — the 16 KiB CODE window under -c hc8s).
+
+   Exercises: string (the path token + entry-name comparison), result (the
+   Dir.list match), closures/recursion over the entry list (find_name — a
+   hand-written tail recursion with tuple destructuring and string content
+   equality), the Dir/List wrappers and u32 fields in the entry tuple.
+
+   The harness stages 123.456 (letter-free: typed letters arrive lowercased
+   through the kernel key mapping) on the volume root and passes "./".
+
+   Expected exact console line (harness-pinned; tools/acceptance.py; N is
+   the staged volume root's file count, computed by the harness):
+       DIR=./ N=<root file count> DATA=Y                                     *)
+
+let rec find_name (name : string) (l : list (string * u32 * bool)) =
+    match l with
+    | [] -> false
+    | e :: t -> (match e with | (nm, _, _) -> if nm = name then true else find_name name t)
+
+let dir_mode (p : string) =
+    (Print.string "DIR=";
+     Print.string p;
+     (match Dir.list p with
+      | Ok l ->
+          let found = find_name "123.456" l in
+          (Print.string " N=";
+           Print.u16 (List.length l);
+           Print.string " DATA=";
+           Print.string (if found then "Y" else "N"))
+      | Error _ -> Print.string " DIRERR"))
+
+let main = fun () ->
+    let a = Sys.args () in
+    let path = List.nth a 0 in
+    (match path with
+     | Some p -> dir_mode p
+     | None -> Print.string "NOARG")

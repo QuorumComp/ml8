@@ -1,0 +1,64 @@
+(* closure_rt.ml8 — M4 carry-forward runtime witness (a), plan M6 task 6(a):
+   a FIRST-CLASS CLOSURE allocated as a record, called through the record
+   (indirect dispatch via the record's code field), and released through the
+   universal-family drain (the K7 shape: guard-cmp -> dtor -> leave-chain) —
+   all three escaping shapes in one run:
+
+     - f, g: functions RETURNED from mkadd/mkb with a runtime-determined
+       capture (a scalar and a HEAP block respectively — g's record owns a
+       captured bytes block, so its destructor releases a child through the
+       nested worklist pass);
+     - p: a PARTIAL APPLICATION of the two-parameter `add` (the stage-wrapper
+       record shape).
+
+   The three records are let-bound inside `_u`'s right-hand side: they are
+   released when that inner block ends — the universal-family drain runs
+   THERE, mid-run, and the code after it exercises the allocator post-drain:
+   three fresh blocks are allocated and their content round-trips. A drain
+   that corrupted the allocator (a phantom double-release — the F-1 class; a
+   drifted DE ring) lands the post-drain blocks on top of each other or on
+   wrong cells — the content check fails or the sentinel is never reached.
+   What this program CANNOT observe is a plain leak: a destructor the drain
+   skips under the default heap leaks blocks the program never touches
+   again — the output is identical — so the destructor chain's presence and
+   shape are witnessed structurally by the golden cited above. The
+   structural half (the record allocation, the indirect call and the K7
+   dispatch chain for THIS program) is pinned by
+   tests/emit.rs::m6b_closure_rt_record_alloc_indirect_call_k7.
+
+   Expected exact console lines (harness-pinned; tools/acceptance.py):
+       CLO=12 43 15
+       CLO-OK                                                              *)
+
+let mkadd (k : i16) = fun x -> x + k
+
+let mkb (b : bytes) = fun x -> x + Bytes.length b
+
+let add (a : i16) (b : i16) = a + b
+
+let main = fun () ->
+    let _u = (let f = mkadd 5 in
+              let g = mkb (Bytes.create 40) in
+              let p = add 7 in
+              (Print.string "CLO=";
+               Print.i16 (f 7);        (* 7 + 5  = 12 — call through f's record *)
+               Print.char ' ';
+               Print.u16 (g 3);        (* 3 + 40 = 43 — g's capture is a heap block *)
+               Print.char ' ';
+               Print.i16 (p 8);        (* 7 + 8  = 15 — partial application *)
+               Print.newline ();
+               ())) in
+    let b1 = Bytes.create 6 in
+    let b2 = Bytes.create 6 in
+    let b3 = Bytes.create 6 in
+    (let a1 = raw.addr_of b1 in
+     let a2 = raw.addr_of b2 in
+     let a3 = raw.addr_of b3 in
+     (raw.poke8 a1 1;
+      raw.poke8 a2 2;
+      raw.poke8 a3 3;
+      (if raw.peek8 a1 = 1 && raw.peek8 a2 = 2 && raw.peek8 a3 = 3 then
+           (Print.string "CLO-OK")
+       else
+           (Print.string "CLO-BAD"));
+      Print.newline ()))

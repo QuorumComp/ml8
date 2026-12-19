@@ -1,0 +1,122 @@
+(* heap_reuse.ml8 — brief §6 item 5 (RC returns heap memory between
+   iterations of an allocation loop, demonstrated on a small --heap 2048)
+   plus the M5.1 F-2 and M5.2 handoffs (free-list length/integrity over
+   mixed-size alloc/free; churn quantification). Runs under --heap 2048:
+
+   Phase 1 — free-list integrity / the F-2 splice witness. Three mixed-size
+   blocks A(300) B(50) C(400) come off the bump pointer contiguously (the
+   first three allocations of the run; startup explicitly initialises the
+   control words, so the layout is deterministic — the recorded addresses
+   CHECK the assumed 306/56 stepping). A and B are freed in that order
+   (free list B -> A), then D(60) forces a NON-HEAD first-fit split of A:
+   B is too small, so pred = B when A is found. The pinned contract
+   (M5.1): the split remainder is spliced at the FOUND position — B's
+   next-free link must point at the remainder's exact address. Pre-fix the
+   unconditional re-anchor orphaned B (this check reads 0 instead). Every
+   assertion reads the {rc, size} header through raw.peek8 (little-endian
+   words) at computed addresses: the free overlay keeps size, rc carries the
+   next-free link (0 = end of list).
+
+   Phase 2 — head-split reuse. C and D freed; E(100) must land on C's block
+   (found at the head, pred = 0), the remainder inherits D's link and takes
+   the head — address equality plus the two header words pin it.
+
+   Phase 2b — the explicit free-list LENGTH + integrity witness (the M5.1
+   F-2 handoff): after E's release the list is exactly the five nodes
+   E -> rem(C) -> D -> B -> rem(A) -> nil; a counted walk reads every link
+   field and pins the count, on top of the per-node address/size checks of
+   phases 1–2 (mixed sizes, non-head split history).
+
+   Phase 3 — churn (the reuse-completion proof + fragmentation witness).
+   100 iterations x ~600 bytes allocated and released (~60 KB cumulative,
+   30x the heap) complete ONLY through free-list reuse — without it the run
+   traps OOM, so the sentinel IS the reuse evidence. The churn sizes are
+   constant per iteration, so the first-fit pattern is periodic; any
+   observed growth beyond this shape is the documented v1 no-coalescing
+   fragmentation family (quantified in tests/README.md).
+
+   Any failed check prints REUSE-BAD <n> instead of the sentinel. Expected
+   exact console line (harness-pinned; tools/acceptance.py):
+       REUSE-OK                                                               *)
+
+let mutable bad : u16 = 0
+
+let chk (c : bool) = if c then () else bad <- bad + 1
+
+(* The little-endian word at addr (the {rc, size} / next-link fields). *)
+let peek16 (addr : u16) =
+    let lo = u8_to_u16 (raw.peek8 addr) in
+    let hi = u8_to_u16 (raw.peek8 (addr + 1)) in
+    lo + hi * 256
+
+(* The free-list node COUNT starting at a freed block's header address
+   (a free block overlays its rc field with the next-free link; 0 = end
+   of list). Reads only — no allocation may happen between the frees and
+   the walk (the layout is the deterministic one the checks below pin). *)
+let rec fl_walk (p : u16) (n : u16) =
+    let nx = peek16 p in
+    if nx = 0 then n else fl_walk nx (n + 1)
+
+let drop_it (b : bytes) = ()
+
+let rec churn (n : u16) =
+    if n = 0 then
+        ()
+    else
+        (let b = Bytes.create 300 in
+         let c = Bytes.create 300 in
+         let l = [1; 2; 3] in
+         let s = Bytes.length b + Bytes.length c + List.length l in
+         if s = 603 then churn (n - 1) else Print.string "CHURN-SHAPE")
+
+let main = fun () ->
+    let ba = Bytes.create 300 in
+    let bb = Bytes.create 50 in
+    let bc = Bytes.create 400 in
+    let a1 = raw.addr_of ba in
+    let a2 = raw.addr_of bb in
+    let a3 = raw.addr_of bc in
+    (* Bump contiguity: block totals are 4-byte header + payload
+       (302/52/402), so the content addresses step 306 and 56. *)
+    let k0 = chk (a2 = a1 + 306) in
+    let k1 = chk (a3 = a2 + 56) in
+    let d0 = drop_it ba in
+    let d1 = drop_it bb in
+    (* D(60) -> payload 62: first-fit walks B(52, too small) then finds
+       A(302) with pred = B — the non-head split. *)
+    let bd = Bytes.create 60 in
+    let k2 = chk (raw.addr_of bd = a1) in
+    let k3 = chk (peek16 (a2 - 6) = a1 + 60) in (* B.next = spliced remainder *)
+    let k4 = chk (peek16 (a2 - 4) = 52) in      (* B's size survived the free *)
+    let k5 = chk (peek16 (a1 - 6) = 1) in       (* D's rc = 1 (allocated)     *)
+    let k6 = chk (peek16 (a1 - 4) = 62) in      (* D's size field             *)
+    let k7 = chk (peek16 (a1 + 60) = 0) in      (* remainder's link = sn = 0  *)
+    let k8 = chk (peek16 (a1 + 62) = 236) in    (* remainder payload 240-4    *)
+    let d2 = drop_it bd in
+    let d3 = drop_it bc in
+    (* E(100) -> payload 102: found at the HEAD (C, 402) — pred = 0. *)
+    let be = Bytes.create 100 in
+    let k9 = chk (raw.addr_of be = a3) in       (* reuse: E lands on C's block *)
+    let k10 = chk (peek16 (a3 + 100) = a1 - 6) in (* remainder inherits D's block ptr *)
+    let k11 = chk (peek16 (a3 + 102) = 296) in  (* remainder payload 300-4    *)
+    let k12 = chk (peek16 (a1 - 6) = a2 - 6) in (* D still linked: D -> B (block ptrs) *)
+    let d4 = drop_it be in
+    (* Phase 2b — the explicit free-list LENGTH + integrity witness (the
+       M5.1 F-2 handoff, plan M6): after E's release the list is exactly
+       E -> rem(C) -> D -> B -> rem(A) -> nil — FIVE nodes, mixed sizes
+       (102/296/62/52/236), two split remainders, one non-head split in
+       the history (phase 1's D-of-A). E's own header is new since the
+       phase-2 checks and is read back here (link w0, size w1); the rest
+       of the chain stands pinned by k3/k7/k10/k11/k12 and E's release
+       only prepends. The counted walk fl_walk reads every link field
+       and pins the LENGTH: an orphaned remainder (the pre-F-2
+       unconditional re-anchor) or a mis-spliced node counts wrong here
+       even when every individual address check passed. *)
+    let w0 = chk (peek16 (a3 - 6) = a3 + 100) in (* E.next = rem(C) block *)
+    let w1 = chk (peek16 (a3 - 4) = 102) in      (* E's size survived free  *)
+    let wl = chk (fl_walk (a3 - 6) 1 = 5) in     (* the list holds 5 nodes  *)
+    let u = churn 100 in
+    if bad = 0 then
+        (Print.string "REUSE-OK"; Print.newline ())
+    else
+        (Print.string "REUSE-BAD"; Print.u16 bad; Print.newline ())

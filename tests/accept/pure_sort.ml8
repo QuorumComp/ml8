@@ -1,0 +1,48 @@
+(* pure_sort.ml8 — brief §6 acceptance criterion 1: sort/fold/print a small
+   list of numbers, in ml8 itself (the v1 stdlib ships no sort). Coverage:
+   inference (insert/isort carry NO annotations — the list-i8 instantiation
+   flows from main's literal; show_list pins its parameter types explicitly),
+   ADT + pattern matching (list patterns []/::), closures (the fold and
+   filter predicates), monomorphized generics at two concrete types
+   (List.fold_left/filter/length on list i8, List.length on list string),
+   heap allocation and RC (every intermediate — the input literal, the
+   sorted list, the filter result, the string list — releases at scope
+   exit).
+
+   Expected exact console line (harness-pinned; tools/acceptance.py):
+       sorted:-8 -3 0 5 7 7 12 sum=20 len=7 pos=4 ns=3                       *)
+
+let rec insert x l =
+    match l with
+    | [] -> [x]
+    | y :: t -> if x <= y then x :: l else y :: insert x t
+
+let rec isort l =
+    match l with
+    | [] -> []
+    | x :: t -> insert x (isort t)
+
+let rec show_list (first : bool) (l : list i8) =
+    match l with
+    | [] -> ()
+    | x :: t ->
+        ((if first then Print.i8 x else (Print.char ' '; Print.i8 x));
+         show_list false t)
+
+let main = fun () ->
+    let input = [7; (-3); 12; 0; (-8); 5; 7] in
+    let sorted = isort input in
+    let sum = List.fold_left (fun a x -> a + x) 0 sorted in
+    let pos = List.length (List.filter (fun x -> x > 0) sorted) in
+    let ns = List.length ["alpha"; "beta"; "gamma"] in
+    (Print.string "sorted:";
+     show_list true sorted;
+     Print.string " sum=";
+     Print.i8 sum;
+     Print.string " len=";
+     Print.u16 (List.length sorted);
+     Print.string " pos=";
+     Print.u16 pos;
+     Print.string " ns=";
+     Print.u16 ns;
+     Print.newline ())

@@ -354,6 +354,30 @@ fn determinism_every_fixture_twice() {
         let b = emit_fixture(name);
         assert_eq!(a, b, "{name}: emission is not deterministic");
     }
+    // M6 review (optional item): the shipped acceptance sources
+    // (tests/accept/*.ml8 — what the batteries build through `ml8 build`)
+    // must emit deterministically too.
+    let accept = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("accept");
+    let mut sources: Vec<PathBuf> = std::fs::read_dir(&accept)
+        .unwrap_or_else(|e| panic!("missing {}: {e}", accept.display()))
+        .map(|r| r.unwrap().path())
+        .filter(|p| p.extension().map(|e| e == "ml8").unwrap_or(false))
+        .collect();
+    sources.sort();
+    assert!(
+        sources.len() >= 11,
+        "expected the full acceptance source set, got {}",
+        sources.len()
+    );
+    for p in &sources {
+        let src = std::fs::read_to_string(p)
+            .unwrap_or_else(|e| panic!("accept source {}: {e}", p.display()));
+        let a = emit_ok(&src);
+        let b = emit_ok(&src);
+        assert_eq!(a, b, "{}: acceptance emission is not deterministic", p.display());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -621,6 +645,71 @@ fn golden_tail_loop_frame_padding() {
     assert!(body.contains("push\thl"), "prologue saves HL for the tail");
     // The other call (go → loop) is also a tail; main's call is not.
     assert!(body.contains("\tstow\tde,7"), "second param cell STOW missing");
+}
+
+#[test]
+fn golden_accept_tail_loop_zero_sp_drift() {
+    // M6 acceptance (brief §6 item 5): tests/accept/tail_accept.ml8 — the
+    // 20,000-iteration self-tail probe that rides the harness. This is the
+    // structural half of its witness ("no DE/HL SP change across the self-
+    // tail loop"): per iteration the HL-stack ops balance (the prologue's
+    // single `push hl` against the tail path's single `pop hl`; the second
+    // `pop hl` is the non-tail return path) and the tail path's LCR release
+    // is exactly the prologue's frame allocation (N × `push de` ↔ `add
+    // t,N`), so both stacks return to their entry values every iteration —
+    // zero drift over the whole loop. The runtime half is the harness run:
+    // any drift would trip the kernel stack-overflow fault long before
+    // iteration 20,000 of the 256-cell DE ring.
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("accept");
+    let src = std::fs::read_to_string(dir.join("tail_accept.ml8"))
+        .expect("read the acceptance tail-loop program");
+    let asm = emit_ok(&src);
+    let f = idx_after(&asm, "ml8_fn_walk:", 0, "walk fn");
+    let g = idx_after(&asm, "\nml8_", f + 1, "next fn");
+    let body = &asm[f..g];
+    // HL stack: the prologue saves the link exactly once; the tail path
+    // restores it exactly once (plus the return path's restore).
+    assert_eq!(body.matches("push\thl").count(), 1, "prologue saves HL once");
+    assert_eq!(body.matches("pop\thl").count(), 2, "tail + return paths restore HL");
+    // DE ring: the prologue allocates N frame cells — the CONTIGUOUS
+    // `push de` run right after the saved link (any later `push de` are
+    // outgoing call args: transient, popped by the callee's epilogue, never
+    // part of the loop-carried frame) ...
+    let lines: Vec<&str> = body.lines().collect();
+    assert!(lines[0].trim_end() == "ml8_fn_walk:", "the region must start at the label");
+    let mut li = 1;
+    while li < lines.len() && !lines[li].contains("push\thl") {
+        li += 1;
+    }
+    assert!(li < lines.len(), "prologue must save the link");
+    li += 1;
+    let mut prologue_allocs = 0;
+    while li < lines.len() && lines[li].trim() == "push\tde" {
+        prologue_allocs += 1;
+        li += 1;
+    }
+    assert!(prologue_allocs >= 2, "frame allocation missing");
+    // ... and the tail path releases exactly N before the direct jump.
+    let tail_i = idx_after(body, ".Le3:", 0, "tail path");
+    let jump_i = idx_after(body, "j\tml8_fn_walk", tail_i, "direct self-jump");
+    assert!(
+        !body[..jump_i].contains("jal\tml8_fn_walk"),
+        "tail loop must not jal itself"
+    );
+    let tail = &body[tail_i..jump_i];
+    assert_eq!(tail.matches("pop\thl").count(), 1, "tail path restores the link once");
+    assert!(tail.contains("lcr\tt,(c)"), "SP read missing");
+    assert!(tail.contains("lcr\t(c),t"), "SP write-back missing");
+    let add_at = tail.find("add\tt,").expect("the LCR adjust carries an add");
+    let digits: String = tail[add_at + 6..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    let released: usize = digits.parse().expect("numeric SP delta");
+    assert_eq!(
+        released, prologue_allocs,
+        "per-iteration drift: the prologue allocates {prologue_allocs} DE cells but the tail releases {released}"
+    );
 }
 
 #[test]
@@ -3132,4 +3221,111 @@ fn m52_r5_primitive_wrappers_release_their_param_at_exit() {
         );
         assert_eq!(ret, 0, "{label}: the borrow path never retains");
     }
+}
+
+// ---------------------------------------------------------------------------
+// M6b carry-forward witnesses (plan M6 task 6): the runtime witnesses riding
+// tools/acceptance.py get their structural half here — pinned against the
+// VERY acceptance sources, so a compiler change that stops emitting the
+// claimed shape fails the suite even if the run would still happen to pass.
+// ---------------------------------------------------------------------------
+
+fn accept_src(name: &str) -> String {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("accept");
+    std::fs::read_to_string(dir.join(name))
+        .unwrap_or_else(|e| panic!("read the acceptance program {name}: {e}"))
+}
+
+#[test]
+fn m6b_closure_rt_record_alloc_indirect_call_k7() {
+    // Plan M6 task 6(a) — the structural half of tests/accept/closure_rt.ml8:
+    // (1) each escaping closure shape really ALLOCATES a record and stores
+    //     its code label into the record's code field (mkadd's returned
+    //     lambda; main's partial application `add 7`);
+    // (2) the calls go THROUGH the records — exactly three indirect
+    //     `jal (ft)` sites (f 7 / g 3 / p 8), never a direct jal to a stage
+    //     wrapper;
+    // (3) the drain carries the universal-family dispatch (the K7 shape) for
+    //     all three closure codes: guard cmp -> dtor jal -> leave-chain.
+    let asm = emit_ok(&accept_src("closure_rt.ml8"));
+
+    // (1) record allocation + code-field store in both allocating bodies.
+    for label in ["ml8_fn_mkadd", "ml8_fn_main"] {
+        let lines = region_lines(&asm, label);
+        let alloc = lines.iter().position(|l| l == "jal\tml8_alloc");
+        assert!(
+            alloc.is_some(),
+            "{label}: the closure record allocation is missing"
+        );
+        let code = lines
+            .iter()
+            .position(|l| l.starts_with("ld\tft,ml8_wrap_"))
+            .unwrap_or_else(|| panic!("{label}: the code-label store into the record is missing"));
+        assert!(
+            alloc.unwrap() < code,
+            "{label}: the code store must follow the allocation"
+        );
+        assert!(
+            lines[code..].iter().any(|l| l == "ld\t(de),ft"),
+            "{label}: the code word must be stored into the record (ld (de),ft)"
+        );
+    }
+
+    // (2) the three calls are indirect through the records.
+    let main_lines = region_lines(&asm, "ml8_fn_main");
+    let indirect = main_lines
+        .iter()
+        .filter(|l| **l == "jal\t(ft)")
+        .count();
+    assert_eq!(
+        indirect, 3,
+        "closure_rt: expected exactly 3 indirect call sites (f/g/p), found {indirect}"
+    );
+
+    // (3) the K7 dispatch chain in the drain — one guarded closure dtor per
+    //     distinct code, each match leaving the chain (the k7 discipline).
+    let drain = routine_region(&asm, "ml8_drain");
+    let mut dtors = 0;
+    let mut from = 0;
+    while let Some(k) = drain[from..].find("jal\tml8_dtor_cl") {
+        let k = from + k;
+        // The guard compare precedes the destructor…
+        let cmp = drain[..k].rfind("cmp\tft,bc").expect("dispatch cmp");
+        let window = &drain[cmp..k];
+        // …with NO label definition between them and at least one conditional
+        // jump (the k7 shape, verbatim).
+        assert!(
+            !window
+                .lines()
+                .any(|l| l.trim_end().ends_with(':') && !l.trim_start().starts_with(';')),
+            "a label sits between the guard cmp and the dtor jal: {window:?}"
+        );
+        assert!(
+            window.lines().any(|l| l.trim().starts_with("j/")),
+            "no conditional guard before the dtor jal: {window:?}"
+        );
+        // A match runs the destructor and LEAVES the chain.
+        let after = &drain[k..];
+        let next2 = &after[..(after
+            .find('\n')
+            .map(|x| {
+                after[x + 1..]
+                    .find('\n')
+                    .map(|y| x + 1 + y)
+                    .unwrap_or(after.len())
+            })
+            .unwrap_or(after.len()))];
+        assert!(
+            next2.lines().skip(1).any(|l| l.trim().starts_with("j\t")),
+            "the matched destructor must jump out of the chain: {next2:?}"
+        );
+        dtors += 1;
+        from = k + 5;
+    }
+    assert!(
+        dtors >= 3,
+        "expected the three closure destructors in the drain, found {dtors}"
+    );
 }

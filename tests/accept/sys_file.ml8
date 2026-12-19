@@ -1,0 +1,64 @@
+(* sys_file.ml8 — brief §6 acceptance criterion 2 (systems milestone), the
+   FILE half: a utility taking a path from the command line, reading the
+   file into a bytes buffer and printing the result.
+
+   Exercises: string (the path token + literals), bytes (File.read into a
+   buffer, Bytes.length), result (File.open/File.read matches), raw
+   (raw.addr_of + raw.peek8 boundary checks of the first/last content byte),
+   the File/Sys wrappers, a mutable global (the `seen` walk counter — the
+   §3.3 assignment order: RHS, release old, store) and a tail-recursive
+   walk over the buffer length.
+
+   NOTE — why two programs instead of one systems_util: under the pinned
+   `-c hc8s` link the CODE window is 16 KiB (home pool $0000+$4000; the
+   data/bss pool is the separate $C000 at $4000 — asmotor group.c
+   group_SetupHC8XXSmall). A single program combining the File wrappers,
+   the Dir wrappers AND the command-line handling measurably exceeds that
+   window at every --heap (link fails: "No space for section Bss" / the
+   entry-placement error); File-half-only and Dir-half-only each link with
+   room. The bisect evidence is recorded in tests/README.md. Criterion 2
+   ("reads a file into a bytes buffer OR lists a directory", path from the
+   command line) is covered by this program plus sys_dir.ml8.
+
+   Data file: 123.456 — 300 bytes, byte i = (i*7+3) mod 256 (first byte 3,
+   last byte (299*7+3) mod 256 = 48). The name is LETTER-FREE on purpose:
+   typed command-line letters arrive LOWERCASED through the kernel key
+   mapping (so a staged "123.BIN" would echo as "123.bin"), while digits
+   and dots pass through unchanged — the expected PATH token round-trips.
+
+   Expected exact console line (harness-pinned; tools/acceptance.py):
+       PATH=123.456 LEN=300 RAWOK WALK=300                                   *)
+
+let mutable seen : u16 = 0
+
+let rec walk (n : u16) (i : u16) =
+    if i < n then (seen <- seen + 1; walk n (i + 1)) else ()
+
+let file_mode (p : string) =
+    (Print.string "PATH=";
+     Print.string p;
+     (match File.open p with
+      | Ok fh ->
+          (match File.read fh 300 with
+           | Ok b ->
+               let n = Bytes.length b in
+               let pa = raw.addr_of b in
+               let c0 = raw.peek8 pa in
+               let cl = raw.peek8 (pa + n - 1) in
+               let ok = (c0 = 3) && (cl = 48) in
+               (Print.string " LEN=";
+                Print.u16 n;
+                Print.string (if ok then " RAWOK" else " RAWBAD");
+                walk n 0;
+                Print.string " WALK=";
+                Print.u16 seen;
+                File.close fh)
+           | Error _ -> Print.string " READERR")
+      | Error _ -> Print.string " OPENERR"))
+
+let main = fun () ->
+    let a = Sys.args () in
+    let path = List.nth a 0 in
+    (match path with
+     | Some p -> file_mode p
+     | None -> Print.string "NOARG")

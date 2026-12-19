@@ -1,0 +1,61 @@
+(* fresharg.ml8 — M4 carry-forward runtime witness (e), plan M6 task 6(e)
+   (M5.2 Reviewer INFO I2): the FRESH-ARGUMENT IDIOM under a small --heap.
+
+       let p = raw.addr_of (Bytes.create 18) in
+       (poke the pattern through p; allocate churn; read the pattern back)
+
+   M5.2's lifetime rule: a fresh owned value in a non-consuming callee's
+   argument position is bound to a let-discipline temp whose liveness spans
+   the WHOLE binding — the buffer must not be released (and therefore
+   re-served by the allocator) while `p` is still in use. The structural
+   witness m52_r4 pins the emitted order (addr_of < poke8 < release); this
+   is the runtime proof under heap pressure.
+
+   The churn is deliberately the SAME size class as the buffer (4 ×
+   Bytes.create 18 — block totals of 24 B each, an exact fit): if the temp
+   were released right after the addr_of call (the shape M5.2 removed),
+   the first churn allocation would land exactly on the buffer and its
+   marker write (offset 0, values 200..203) would corrupt the pattern
+   (bytes 100..117) — the read-back catches it (FRESH-BAD <n>). Under the
+   shipped discipline the buffer is live through the whole body, the churn
+   comes off the bump pointer / free list elsewhere, and every pattern byte
+   reads back exact (FRESH-OK). The churn blocks' lengths are read back too
+   (t = 72), pinning their integrity as well.
+
+   Runs under --heap 512 (small; the witness is about reuse timing, not
+   capacity). Expected exact console line (harness-pinned;
+   tools/acceptance.py):
+       FRESH-OK                                                                *)
+
+let rec fill (a : u16) (i : u16) =
+    if i < 18 then
+        (raw.poke8 (a + i) (u16_to_u8 (i + 100)); fill a (i + 1))
+    else
+        ()
+
+let mkc (v : u8) =
+    let b = Bytes.create 18 in
+    (raw.poke8 (raw.addr_of b) v; b)
+
+let rec walk (a : u16) (i : u16) (n : u16) (bad : u16) =
+    if i < n then
+        (let v = u16_to_u8 (i + 100) in
+         if raw.peek8 (a + i) = v then walk a (i + 1) n bad
+         else walk a (i + 1) n (bad + 1))
+    else
+        bad
+
+let main = fun () ->
+    let p = raw.addr_of (Bytes.create 18) in
+    let u = fill p 0 in
+    let q1 = mkc 200 in
+    let q2 = mkc 201 in
+    let q3 = mkc 202 in
+    let q4 = mkc 203 in
+    let bad = walk p 0 18 0 in
+    let t = Bytes.length q1 + Bytes.length q2 + Bytes.length q3 + Bytes.length q4 in
+    ((if bad = 0 && t = 72 then
+          (Print.string "FRESH-OK")
+      else
+          (Print.string "FRESH-BAD"; Print.u16 bad));
+     Print.newline ())

@@ -1,9 +1,22 @@
-# tools/probes — F-3 investigation corpus
+# tools/probes — investigation corpus & one-off runners
 
-Relocated at M5 acceptance (2026-12-18) from ad-hoc scratch (`tools/repro_*.ml8`,
-`~/.local/tmp/m5res/`). These are the repro/characterization probes for the
-F-3 defect (heap corruption following TAIL-CALL consumption of a `Dir.list`
-result — see the M5 acceptance record in `IMPLEMENTATION-PLAN.md`).
+Nothing in this directory is wired into any shipped harness (`cargo test`,
+`tools/smoke.py`, `tools/acceptance.py`) — it is the evidence trail of the
+F-3 investigation and the M4 runtime bring-up, kept for reproduction. Two
+families live here:
+
+1. **F-3 investigation corpus** (relocated at M5 acceptance, 2026-12-18,
+   from ad-hoc scratch `tools/repro_*.ml8`, `~/.local/tmp/m5res/`) — the
+   repro/characterization probes for the F-3 defect (heap corruption
+   following TAIL-CALL consumption of a `Dir.list` result — see the M5
+   acceptance record in `IMPLEMENTATION-PLAN.md`).
+2. **M4 runner scripts** (relocated at M6b tidy-up, 2026-12-19, from
+   `tools/` top level) — the emulator debug-protocol instruments behind the
+   M4 runtime claims (see the second table below).
+
+The permanent regression witnesses live in `tools/smoke/` (f3t1/f3t2/f3tq/
+f3fc/f3t5); `tools/dbg_run.py` (top level) stays as the single-program
+debug companion for both families.
 
 **Status: F-3 CLOSED 2026-12-18** — root cause confirmed as F-1's phantom-arm
 double release (the tail shape's pre-jump release runs while the retained list
@@ -44,3 +57,31 @@ before running under `dbg_run.py` / `dbg_run_patched.py`, and read any Error
 | `e3.ml8` | pure-ml8 + a 280-byte block held across the build + a mid-build syscall (`kernel_version`), tail ×2 | adds the Dir-struct-sized resident block and a syscall to the kernel-free shape — clean on both (`41 4100`) |
 | `f3w2.ml8` | tail-consumed Dir.list, then a free-list integrity walk | the instrumented walker. NOTE: its pure-source marker blocks never reach the free list (a `raw.addr_of` read of a heap binder retains-orphan / move-evaporates it — the leak-class finding in the F-3 record), so the source-level seeds only walk the leaked marker's rc word (v1/v2 verdict artifact: `mn=1`). Use `dbg_run_patched.py` for the seeding instrument of record: it rewrites the emitted asm so both walks seed from `ml8_free_head`'s VALUE. HEAD verdict: 55-node chain, bad=0, all nodes inside the heap window; pre-fix: machine death mid-walk. |
 | `dbg_run_patched.py` | — | INVESTIGATION-ONLY runner (scratch asm rewrite, never touches the compiler or anything shipped): dbg_run.py + the free-head seeding patch. Beware the emission idiom: `ld ft,label` loads the label ADDRESS (immediate); the word-load idiom the emitter itself uses in `ml8_alloc` is `ld bc,label` / `ld ft,(bc)`. |
+
+## M4 runner scripts (evidence trail — relocated at M6b tidy-up, 2026-12-19)
+
+The M4 record (IMPLEMENTATION-PLAN.md) lists the `tools/` probe scripts as
+the M4 evidence trail and dispositions their prune/label at M6 tidy-up:
+they are the emulator debug-protocol instruments behind the M4 runtime
+bring-up (the R2-series runtime-escalation fixes, the register-stack/DE-ring
+discipline, the trap/exit sequence). Investigation-only — none is wired into
+a harness, all use absolute repo paths (moving them broke nothing), and they
+predate `tools/harness.py` (which supersedes them for battery runs). Kept
+here rather than deleted because the M4 record cites them by name.
+
+| Script | Role in the M4 evidence trail |
+|---|---|
+| `crash_probe.py` | boot, break at the kernel's FailEntry, run a program, dump the register-stack state at the fault stop — the crash-class root-cause instrument (the M4 trap/fault-path findings) |
+| `sp_probe.py` | boot, set `spbreak` on a register stack, run, dump state when an SP crosses a threshold — the ring-drift / depth-budget instrument (N9, the tail-loop zero-drift claims) |
+| `step_life.py` | type a program name, Return, then single-step the whole small client lifecycle logging pc/bank/stack-pointers — the lifecycle-wide SP trace |
+| `step_probe.py` | boot, break at a client address, run, single-step the exit path dumping stack pointers — the SP-restored→print→KExit order evidence (K4) |
+| `step_watch.py` | run a raw-asm NP (argv[1]) to its forever-loop, single-step while watching SPs/interrupts — the hand-written-asm companion stepping tool |
+| `sysexit_probe.py` | run a built .bin NP (argv[1]), break at the kernel SysExit, dump the register banks (ring cells), step the exit sequence — the SYS/KExit contract instrument |
+| `type_sp.py` | boot (with/without `-u`), answer the menu, type characters WITHOUT Return polling the FT stack pointer — the keystroke/lifecycle SP-interleaving probe |
+
+Usage notes: each takes its program/addresses via argv or env (read the
+docstring header); `NO_U=1` disables the `-u` UART host where the script
+honours it. For anything reproducible prefer `tools/dbg_run.py` (top level:
+build + stage + run + capture in one command, `ML8_BIN` selects the compiler
+under test, `BREAK_AT`/`SP_POLL`/`KERNEL_SYMS` cover the breakpoint/polling
+uses these scripts pioneered).

@@ -1,0 +1,25 @@
+(* list1000.ml8 — brief §6 item 5 / §3.3: a 1000-element list built WITHOUT
+   deep recursion (the tail-recursive `build`), then runtime equality
+   (list `=` iterates the spine, never recursing per element), fold and
+   release (the per-family destructor worklist drains iteratively — a
+   2 x 1000-cell sweep at scope exit) over the full spine. Two independently
+   built lists are compared for structural equality. Peak heap: 2 x 1000
+   cells (~18 KB) under the default 32 KiB.
+
+   Expected exact console line (harness-pinned; tools/acceptance.py):
+       LEN=1000 SUM=500500 EQ=Y                                             *)
+
+let rec build (n : i16) (acc : list i16) =
+    if n = 0 then acc else build (n - 1) (n :: acc)
+
+let main = fun () ->
+    let l1 = build 1000 [] in
+    let l2 = build 1000 [] in
+    let sum = List.fold_left (fun (a : i32) (x : i16) -> a + i16_to_i32 x) 0 l1 in
+    (Print.string "LEN=";
+     Print.u16 (List.length l1);
+     Print.string " SUM=";
+     Print.i32 sum;
+     Print.string " EQ=";
+     Print.string (if l1 = l2 then "Y" else "N");
+     Print.newline ())

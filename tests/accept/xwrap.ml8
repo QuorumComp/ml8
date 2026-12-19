@@ -1,0 +1,65 @@
+(* xwrap.ml8 — M4 carry-forward runtime witness (b), plan M6 task 6(b): the
+   emitted EXTERN WRAPPER at runtime — hand-written ASMotor stubs
+   (xwrap_stub.asm, linked via `ml8 build xwrap.ml8 ... xwrap_stub.asm`)
+   reached through the pinned dual-ABI sequence, with HL-stack params:
+
+     - spill3 : u8 -> i32 -> u16 -> u16 — the u8 places in lane T (the
+       FT-resident phase-B load, last); the i32 is NOT the first param, so
+       it cannot take the ladder and starts the HL-stack phase (D2) as a
+       TWO-word spill (high word first, low word last — N6); the trailing
+       u16 joins the stack phase (one more word). The stub consumes all
+       three words with the documented swap-pop idiom (N5) and returns
+       p0 + p1-low + p2: the exact sum witnesses the lane placement and
+       that every spilled word was consumed. A non-consuming stub leaves
+       the wrapper's `pop hl` popping a spilled word instead of the saved
+       internal link — garbage return, no fresh Ready.
+     - combine : i32 -> i32 -> i32 — the wide FIRST param keeps the FT
+       ladder (MSW in FT, its LSW committed to the FT-ring cell by the
+       wrapper's `push ft`); the SECOND i32 spills as the same two-word
+       shape. The stub returns the second param RECONSTRUCTED in the
+       correct word order as the result ladder (high word into FT, low
+       word into the FT-ring cell via STOW). The operands keep high !=
+       low, so a stub assuming the opposite word order prints a different
+       value — this is the N6 ordering witness; a stub that forgot the
+       STOW prints the wrapper's committed cell (7's low half) instead.
+
+   KNOWN BOUNDARY (found by this witness on its first run; CONFIRMED at M6
+   acceptance as MAJOR-1 — a pre-existing M4 emit_extern_wrapper baseline
+   defect, reported to the Director, NOT worked around silently): the
+   wrapper corrupts a placement IFF >=1 param is placed in the DE pair or
+   the D/E lanes. Such a placement implies an FT-resident placement exists
+   (the first non-unit param always claims lane T / the FT pair / the wide
+   ladder), and every ring read hubs through DE (`pick de,k`) — so the
+   always-present phase-B FT-resident load clobbers the earlier DE-pair
+   value and the whole DE pair, and any later ring read clobbers the D/E
+   lanes' bytes (PICK writes the whole pair). Spilling is ORTHOGONAL: a
+   spill-forcing signature that places nothing in DE/D/E never enters the
+   corrupting path. Measured: `mix : u16->u16->u16->u16->u16` (FT/BC/DE + 1
+   spilled word) returned 8000 (= p0+p0cell+p2+p3 arithmetic with DE
+   clobbered to p0's cell) instead of 10000. Reordering alone cannot fix it
+   (the constraint cycle: D/E lane loads must precede the FT-resident load —
+   their T hub clobbers FT — but the FT-resident pick-de hub clobbers
+   them). Disposition (M6 acceptance, 2026-12-19): REQUIRED HOTFIX before
+   the M7 final report / any extern-dependent use (the M5.1 precedent) —
+   DE-pair reorder + a D/E-lane route decision + runtime mix/D/E witnesses
+   + structural goldens incl. the `de < ft` justification and an N6
+   word-order assertion; NO placement-table change. The two externs below
+   deliberately place nothing in D/E/DE, so they exercise the full pinned
+   sequence (lanes, ladder, wide + single HL-stack spills, N5 consumption,
+   N6 order, result mapping incl. the STOW ladder protocol) without
+   touching the defect.
+
+   Expected exact console line (harness-pinned; tools/acceptance.py):
+       XW=5031 CB=16778240                                                        *)
+
+extern spill3 : u8 -> i32 -> u16 -> u16
+extern combine : i32 -> i32 -> i32
+
+let main = fun () ->
+    let s = spill3 7 16778240 4000 in         (* 7 + 1024 + 4000 = 5031 *)
+    let c = combine 7 16778240 in             (* 16778240 = $01000400: high $0100, low $0400 *)
+    (Print.string "XW=";
+     Print.u16 s;
+     Print.string " CB=";
+     Print.i32 c;
+     Print.newline ())

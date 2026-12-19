@@ -1,0 +1,42 @@
+(* cycle.ml8 — M4 carry-forward runtime witness (c), plan M6 task 6(c): a
+   SINGLE program run cycling allocations through the free list under a
+   small --heap (1024). Each iteration allocates three mixed-size blocks
+   (200/100/40 payload bytes — block totals 206/106/46, ~358 B), the shape
+   check keeps the program honest, and the lets release at the iteration's
+   region end: 100 iterations move ~35.8 KB — 35x the heap — through the
+   free list. Completion with the sentinel IS the reuse evidence (brief
+   §6 item 5): without free-list reuse the run traps OOM long before
+   iteration 100.
+
+   The sizes DECREASE in allocation order (206 > 106 > 46) — the fixed-
+   point requirement for this churn family: with the first-fit scan, a
+   request never splits a LARGER free block when its own exact-size block
+   is further down the list (a smaller block cannot satisfy a larger
+   request), so every iteration re-serves the blocks the previous one
+   freed and no fragmentation scrap accumulates. Measured stable through
+   1000 iterations (~358 KB ≈ 350x the heap) under --heap 1024 — the
+   quantification recipe lives in tests/README.md. A reversed-size shape
+   (e.g. 200/40/100) was measured to GROW and OOM under the same heap —
+   the mid-list split is real allocator behaviour (no coalescing in v1),
+   not a harness artifact.
+
+   Complements heap_reuse.ml8 (whose phases pin the free-list LINK/size
+   integrity and the F-2 splice witness); this is the pure single-run
+   cycling witness of plan task 6(c).
+
+   Expected exact console line (harness-pinned; tools/acceptance.py):
+       CYCLE-OK                                                                *)
+
+let rec cyc (n : u16) =
+    if n = 0 then
+        ()
+    else
+        (let a = Bytes.create 200 in
+         let b = Bytes.create 100 in
+         let c = Bytes.create 40 in
+         let s = Bytes.length a + Bytes.length b + Bytes.length c in
+         if s = 340 then cyc (n - 1) else Print.string "CYC-SHAPE")
+
+let main = fun () ->
+    let u = cyc 100 in
+    (Print.string "CYCLE-OK"; Print.newline ())

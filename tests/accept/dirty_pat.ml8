@@ -1,0 +1,54 @@
+(* dirty_pat.ml8 — the dirty-RAM predecessor (brief §3.5 startup guarantee /
+   §6 item 7), a hardened dirty_a: allocate 40 20-byte blocks (held in a
+   mutable-global retention chain), record every block's address, release
+   them all, then SCRIBBLE the fixed 0xA5 pattern over each freed block's
+   full 26-byte span through raw.poke8 — the {rc, size, next-free} header
+   AND the payload. That is explicit residue over the client heap area,
+   harsher than natural allocator residue: the free list and every freed
+   header now read as garbage.
+
+   Safety: no allocation happens after the scribble (the walk and the pokes
+   are store-only; each 26-byte span ends exactly at its block's end and the
+   next bump item — an address-list cell — starts there, so the live walk
+   structures are never touched). The corrupted free list is therefore never
+   walked; the program exits through KExit leaving the scribbled RAM behind.
+
+   The NEXT program must still start and print its exact output: startup
+   explicitly initialises every runtime control word (heap base/limit/bump,
+   free-list head, RC worklist heads, entry SP snapshots) because the kernel
+   neither zeroes nor loads BSS_S. The harness runs tools/smoke/compute.ml8
+   as the successor and pins its exact OK output.
+
+   Expected exact console line (harness-pinned; tools/acceptance.py):
+       DIRTY                                                                   *)
+
+let mutable hold : list bytes = []
+let mutable al : list u16 = []
+
+let rec fill (n : u16) =
+    if n = 0 then
+        ()
+    else
+        (let b = Bytes.create 20 in
+         let p = raw.addr_of b in
+         hold <- b :: hold;
+         al <- p :: al;
+         fill (n - 1))
+
+let drop_list (l : list bytes) = ()
+
+let rec poke_range (addr : u16) (n : u16) =
+    if n > 0 then (raw.poke8 addr 165; poke_range (addr + 1) (n - 1)) else ()
+
+let rec poke_all (l : list u16) =
+    match l with
+    | [] -> ()
+    | a :: t -> (poke_range (a - 6) 26; poke_all t)
+
+let main = fun () ->
+    (fill 40;
+     Print.string "DIRTY";
+     Print.newline ();
+     drop_list hold;
+     poke_all al;
+     ())
