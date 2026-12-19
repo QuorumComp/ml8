@@ -2721,7 +2721,10 @@ impl<'p> Emitter<'p> {
     /// params: high word first — the hand-written callee consumes/discards
     /// them) → standard register params per the T/B/C/D/E lanes and FT/BC/DE
     /// pairs (D1: a register byte carries only its 8 bits; D2: the first
-    /// unplaceable param starts the stack phase) → `JAL extern` → `pop hl`
+    /// unplaceable param starts the stack phase; M1: the FT-resident
+    /// placements load last; M6.1/MAJOR-1: the D/E-lane bytes park in H/L
+    /// across the ring reads and restore after phase B, and the DE-pair load
+    /// is the last ring read before the call) → `JAL extern` → `pop hl`
     /// restores the internal link → the result maps through unchanged (FT /
     /// T / `FT:FT'` are identical in both conventions) → the internal DE
     /// argument cells pop in the epilogue → `J (HL)`. The wrapper is
@@ -2890,6 +2893,26 @@ impl<'p> Emitter<'p> {
         // (u16 -> u16: FT = a, then FT = b loses a). The FT-resident
         // placements are mutually exclusive (each claims lane T), so phase
         // B loads at most one param.
+        // M6.1 (MAJOR-1): two further clobber fixes ride on top of the M1
+        // ordering. Every ring read (`pick de,k`) rewrites the WHOLE DE pair,
+        // and a lane store into D/E is likewise rewritten by the next ring
+        // read — while the FT-resident load must stay last (its T/FT writes
+        // would clobber any lane load that ran after it). So:
+        //   * the DE-pair load is DEFERRED out of phase 0 to the very last
+        //     ring read before `jal` (block 4c) — nothing after it writes DE,
+        //     and the standard callee preserves DE (callee-saved), so the
+        //     value survives the call;
+        //   * the D/E-lane bytes PARK in H/L instead of storing into D/E
+        //     (below) — H/L survive every ring read and all of phase B (which
+        //     writes DE/T/F/BC and the FT ring only), and the restore block
+        //     (4b) puts them into D/E after phase B.
+        // The two fixes never meet in one wrapper: the DE pair claims lanes
+        // D+E, so a signature placing DE can place no D/E lane and vice
+        // versa (claimed lanes are monotonic and ascending). Reordering alone
+        // cannot fix the lane case (the constraint cycle of the MAJOR-1
+        // record); the park/restore route adds instructions ONLY to wrappers
+        // that actually place a D/E lane, and touches no stack (the HL stack
+        // layout at `jal` is byte-identical to the unparked case).
         for phase in [0u8, 1] {
             for (j, place) in places.iter().enumerate() {
                 let ft_resident =
@@ -2902,15 +2925,23 @@ impl<'p> Emitter<'p> {
                     Place::Lane(l) => {
                         self.il(2, format!("\tpick\tde,{}", slot));
                         self.il(1, "\tld\tt,e");
-                        if *l != 1 {
-                            let reg = match l {
-                                2 => "b",
-                                3 => "c",
-                                4 => "d",
-                                _ => "e",
-                            };
-                            self.il(1, format!("\tld\t{reg},t"));
+                        if *l == 2 {
+                            self.il(1, "\tld\tb,t");
+                        } else if *l == 3 {
+                            self.il(1, "\tld\tc,t");
+                        } else if *l == 4 {
+                            // M6.1: PARK in H — the store into D would not
+                            // survive the next ring read (a `pick de,k`
+                            // rewrites the whole DE pair). H/L are dead
+                            // scratch here: the internal link rides the HL
+                            // stack (saved above) and step 3's pushes already
+                            // ran. Restored by block 4b after phase B.
+                            self.il(1, "\tld\th,t");
+                        } else if *l == 5 {
+                            self.il(1, "\tld\tl,t"); // M6.1: PARK in L
                         }
+                        // l == 1 (lane T): the byte stays in T — that IS the
+                        // FT-resident phase-B placement.
                     }
                     Place::Pair(0) => {
                         self.il(2, format!("\tpick\tde,{}", slot));
@@ -2921,9 +2952,13 @@ impl<'p> Emitter<'p> {
                         self.il(1, "\tld\tft,de");
                         self.il(1, "\tld\tbc,ft");
                     }
-                    Place::Pair(2) => {
-                        self.il(2, format!("\tpick\tde,{}", slot));
-                    }
+                    // M6.1: DEFERRED — the DE-pair load is emitted in block
+                    // 4c, after phase B (the last ring read before `jal`);
+                    // here a phase-B `pick de,k` would rewrite the whole DE
+                    // pair and lose the value. Mutually exclusive with the
+                    // D/E-lane placement (the DE pair claims lanes D+E), so
+                    // 4c never shares a wrapper with the 4b restore.
+                    Place::Pair(2) => {}
                     // Unreachable: only pairs FT/BC/DE (0..=2) are placed.
                     Place::Pair(_) => {}
                     Place::Ladder => {
@@ -2937,6 +2972,54 @@ impl<'p> Emitter<'p> {
                     Place::Stack | Place::Unit => {}
                 }
             }
+        }
+        // (4b) M6.1: the D/E-lane restore — after phase B, before the call.
+        // Exact sequence (only wrappers that parked a D/E lane pay for it):
+        //
+        //   exg ft,hl   ; FT <- the parked bytes (F = H = the D-lane byte,
+        //                T = L = the E-lane byte); HL <- the FT-resident value
+        //   ld  e,t     ; [E lane only] E = the parked E byte — BEFORE T is
+        //                reused by the D restore
+        //   ld  t,f     ; T = the parked D byte
+        //   ld  d,t     ; D = the parked D byte
+        //   exg ft,hl   ; FT <- the FT-resident value, restored byte-exact
+        //
+        // Invariants: the double EXG round-trips the FT-resident value through
+        // HL untouched — byte-exact for all three phase-B shapes (lane T:
+        // (F:T), the FT pair, the ladder MSW) — so the restore's T/F writes
+        // never clobber it, and the parked bytes never route through T while
+        // a live FT-resident value sits there. EXG is a pure register
+        // exchange: no stack cell, no flag, no ring SP is written, so the
+        // HL-stack layout at `jal` is exactly the standard-ABI one (stack
+        // params, then the internal link — the parks rode in REGISTERS, not
+        // cells), the ladder's FT-ring cell protocol is untouched, and BC /
+        // the stack-param words survive. The D/E values then ride `jal` in
+        // callee-saved DE (the standard convention). Lane claims ascend, so a
+        // parked E always comes with a parked D — an E-only park cannot arise
+        // from the table. The D store is unconditional inside the
+        // `parked_d || parked_e` guard for that reason; the only shape it
+        // could write past is that unreachable E-only case (harmless), and a
+        // wrapper that placed no D/E lane never enters the block at all.
+        let parked_d = places.contains(&Place::Lane(4));
+        let parked_e = places.contains(&Place::Lane(5));
+        if parked_d || parked_e {
+            self.il(1, "\texg\tft,hl");
+            if parked_e {
+                self.il(1, "\tld\te,t");
+            }
+            self.il(1, "\tld\tt,f");
+            self.il(1, "\tld\td,t");
+            self.il(1, "\texg\tft,hl");
+        }
+        // (4c) M6.1: the DE-pair load — the LAST ring read before `jal`.
+        // Nothing between here and the call writes DE, and the standard
+        // callee preserves DE (callee-saved, including stack values), so the
+        // value survives to the callee. The frame slot is unchanged (SP_DE
+        // never moves inside the wrapper body), so the read sees the same
+        // cell the phase-0 position would have.
+        if let Some(pj) = places.iter().position(|p| *p == Place::Pair(2)) {
+            let slot = offs[pj] + 1;
+            self.il(2, format!("\tpick\tde,{}", slot));
         }
         // (5) The standard call. The hand-written callee consumes/discards
         // its HL-stack params before returning (the pinned contract).

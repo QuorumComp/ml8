@@ -1,65 +1,82 @@
-(* xwrap.ml8 — M4 carry-forward runtime witness (b), plan M6 task 6(b): the
-   emitted EXTERN WRAPPER at runtime — hand-written ASMotor stubs
-   (xwrap_stub.asm, linked via `ml8 build xwrap.ml8 ... xwrap_stub.asm`)
-   reached through the pinned dual-ABI sequence, with HL-stack params:
+(* xwrap.ml8 — M4 carry-forward runtime witness (b), plan M6 task 6(b),
+   extended by the M6.1 hotfix (MAJOR-1): the emitted EXTERN WRAPPER at
+   runtime — hand-written ASMotor stubs (xwrap_stub.asm, linked via
+   `ml8 build xwrap.ml8 ... xwrap_stub.asm`) reached through the pinned
+   dual-ABI sequence, with HL-stack params AND every register placement
+   class the standard argabi table can produce (lane T, the FT/BC/DE
+   pairs, the wide ladder, the D/E lanes, HL-stack spills — a unit param
+   is witnessed structurally, `m1_unit_param_places_nothing_on_the_standard_side`):
 
-     - spill3 : u8 -> i32 -> u16 -> u16 — the u8 places in lane T (the
-       FT-resident phase-B load, last); the i32 is NOT the first param, so
-       it cannot take the ladder and starts the HL-stack phase (D2) as a
-       TWO-word spill (high word first, low word last — N6); the trailing
-       u16 joins the stack phase (one more word). The stub consumes all
-       three words with the documented swap-pop idiom (N5) and returns
-       p0 + p1-low + p2: the exact sum witnesses the lane placement and
-       that every spilled word was consumed. A non-consuming stub leaves
-       the wrapper's `pop hl` popping a spilled word instead of the saved
-       internal link — garbage return, no fresh Ready.
-     - combine : i32 -> i32 -> i32 — the wide FIRST param keeps the FT
-       ladder (MSW in FT, its LSW committed to the FT-ring cell by the
-       wrapper's `push ft`); the SECOND i32 spills as the same two-word
-       shape. The stub returns the second param RECONSTRUCTED in the
-       correct word order as the result ladder (high word into FT, low
-       word into the FT-ring cell via STOW). The operands keep high !=
-       low, so a stub assuming the opposite word order prints a different
-       value — this is the N6 ordering witness; a stub that forgot the
-       STOW prints the wrapper's committed cell (7's low half) instead.
+      - spill3 : u8 -> i32 -> u16 -> u16 — the u8 places in lane T (the
+        FT-resident phase-B load, last); the i32 is NOT the first param, so
+        it cannot take the ladder and starts the HL-stack phase (D2) as a
+        TWO-word spill (high word first, low word last — N6); the trailing
+        u16 joins the stack phase (one more word). The stub consumes all
+        three words with the documented swap-pop idiom (N5) and returns
+        p0 + p1-low + p2: the exact sum witnesses the lane placement and
+        that every spilled word was consumed. A non-consuming stub leaves
+        the wrapper's `pop hl` popping a spilled word instead of the saved
+        internal link — garbage return, no fresh Ready.
+      - combine : i32 -> i32 -> i32 — the wide FIRST param keeps the FT
+        ladder (MSW in FT, its LSW committed to the FT-ring cell by the
+        wrapper's `push ft`); the SECOND i32 spills as the same two-word
+        shape. The stub returns the second param RECONSTRUCTED in the
+        correct word order as the result ladder (high word into FT, low
+        word into the FT-ring cell via STOW). The operands keep high !=
+        low, so a stub assuming the opposite word order prints a different
+        value — this is the N6 ordering witness; a stub that forgot the
+        STOW prints the wrapper's committed cell (7's low half) instead.
+      - mix : u16 -> u16 -> u16 -> u16 -> u16 — the DE-PAIR case (MAJOR-1):
+        the recorded witness shape — FT / BC / DE pairs plus ONE spilled
+        word. The stub sums the four distinct operands
+        (1000+2000+3000+4000 = 10000). Pre-fix, the wrapper's phase-B
+        FT-resident `pick de` rewrote the whole DE pair, so the stub's
+        `add ft,de` pulled p0's cell (1000) instead of p2 (3000) and
+        printed exactly 8000 — the recorded defect arithmetic, to the
+        digit. Post-fix the DE-pair load is the LAST ring read before
+        `jal` (nothing after it touches DE; the standard callee preserves
+        DE — callee-saved).
+      - lanes : u8 -> u8 -> u8 -> u8 -> u8 — the D/E-LANE case (MAJOR-1):
+        lanes T/B/C/D/E, all five byte lanes. Pre-fix the E-lane load's own
+        `pick de` destroyed the D store and the phase-B load destroyed both.
+        Post-fix the D/E bytes PARK in H/L across the ring reads and are
+        restored by the exg-sandwich block after phase B (the FT-resident
+        value round-trips through HL untouched). The stub computes an
+        asymmetric weighted sum — weights 8/4/2/256/1 on operands 1/2/4/8/16
+        (8*1+4*2+2*4+256*8+16 = 2088) — so ANY lane swap, clobber or
+        misrestored byte changes the output; even a pure D/E transposition
+        flips the packed DE word (2064 -> 4104, result 2088 -> 4128).
 
-   KNOWN BOUNDARY (found by this witness on its first run; CONFIRMED at M6
-   acceptance as MAJOR-1 — a pre-existing M4 emit_extern_wrapper baseline
-   defect, reported to the Director, NOT worked around silently): the
-   wrapper corrupts a placement IFF >=1 param is placed in the DE pair or
-   the D/E lanes. Such a placement implies an FT-resident placement exists
-   (the first non-unit param always claims lane T / the FT pair / the wide
-   ladder), and every ring read hubs through DE (`pick de,k`) — so the
-   always-present phase-B FT-resident load clobbers the earlier DE-pair
-   value and the whole DE pair, and any later ring read clobbers the D/E
-   lanes' bytes (PICK writes the whole pair). Spilling is ORTHOGONAL: a
-   spill-forcing signature that places nothing in DE/D/E never enters the
-   corrupting path. Measured: `mix : u16->u16->u16->u16->u16` (FT/BC/DE + 1
-   spilled word) returned 8000 (= p0+p0cell+p2+p3 arithmetic with DE
-   clobbered to p0's cell) instead of 10000. Reordering alone cannot fix it
-   (the constraint cycle: D/E lane loads must precede the FT-resident load —
-   their T hub clobbers FT — but the FT-resident pick-de hub clobbers
-   them). Disposition (M6 acceptance, 2026-12-19): REQUIRED HOTFIX before
-   the M7 final report / any extern-dependent use (the M5.1 precedent) —
-   DE-pair reorder + a D/E-lane route decision + runtime mix/D/E witnesses
-   + structural goldens incl. the `de < ft` justification and an N6
-   word-order assertion; NO placement-table change. The two externs below
-   deliberately place nothing in D/E/DE, so they exercise the full pinned
-   sequence (lanes, ladder, wide + single HL-stack spills, N5 consumption,
-   N6 order, result mapping incl. the STOW ladder protocol) without
-   touching the defect.
+    The M6.1 fix route (root cause + invariants: IMPLEMENTATION-PLAN.md,
+    M6.1 record): the DE-pair load defers after phase B; the D/E-lane bytes
+    park in H/L (dead scratch inside the wrapper body) and restore through
+    `exg ft,hl / ld e,t / ld t,f / ld d,t / exg ft,hl` — no stack cell, flag
+    or ring SP is written, so the jal-time HL-stack layout stays the exact
+    standard-ABI one. NO placement-table change. The four externs below
+    together exercise the full pinned sequence: lanes, pairs, the ladder,
+    wide + single HL-stack spills, N5 consumption, N6 order, the D/E park/
+    restore, the deferred DE load, and the result mapping incl. the STOW
+    ladder protocol.
 
-   Expected exact console line (harness-pinned; tools/acceptance.py):
-       XW=5031 CB=16778240                                                        *)
+    Expected exact console line (harness-pinned; tools/acceptance.py):
+        XW=5031 CB=16778240 MIX=10000 LN=2088                                                        *)
 
 extern spill3 : u8 -> i32 -> u16 -> u16
 extern combine : i32 -> i32 -> i32
+extern mix : u16 -> u16 -> u16 -> u16 -> u16
+extern lanes : u8 -> u8 -> u8 -> u8 -> u8 -> u16
 
 let main = fun () ->
     let s = spill3 7 16778240 4000 in         (* 7 + 1024 + 4000 = 5031 *)
     let c = combine 7 16778240 in             (* 16778240 = $01000400: high $0100, low $0400 *)
+    let m = mix 1000 2000 3000 4000 in        (* 1000+2000+3000+4000 = 10000 *)
+    let l = lanes 1 2 4 8 16 in               (* 8*1+4*2+2*4+256*8+16 = 2088 *)
     (Print.string "XW=";
      Print.u16 s;
      Print.string " CB=";
      Print.i32 c;
+     Print.string " MIX=";
+     Print.u16 m;
+     Print.string " LN=";
+     Print.u16 l;
      Print.newline ())

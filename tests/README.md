@@ -143,39 +143,45 @@ through `python3 tools/acceptance.py`:
 | Task | Witness | NP / heap | Expected exact lines | What it proves |
 |---|---|---|---|---|
 | 6(a) closure alloc/call/release | `closure_rt.ml8` | `CLOSRT.NP`, default | `CLO=12 43 15` then `CLO-OK` | Three escaping closure shapes — a returned lambda (`mkadd`), a returned lambda capturing a HEAP block (`mkb`), and a partial application (`add 7`) — allocate closure RECORDS (code field + captures), are called THROUGH the records (indirect `jal (ft)`), and release through the universal-family drain mid-run (K7: guard-cmp → dtor → leave-chain); `mkb`'s record owns a captured bytes block, so the drain exercises the nested child-release worklist pass. The post-drain allocations + content round-trip exercise the allocator post-drain: a corruption-class failure (double-release / ring drift) fails the content check or never reaches the sentinel, while a plain leak from a skipped destructor is NOT observable in this program's output under the default heap — the chain's shape is the structural golden's witness. Structural: `tests/emit.rs::m6b_closure_rt_record_alloc_indirect_call_k7`. |
-| 6(b) extern wrapper runtime | `xwrap.ml8` + hand-written `xwrap_stub.asm` (linked via `ml8 build … xwrap_stub.asm` — the extras surface) | `XWRAP.NP`, default | `XW=5031 CB=16778240` | The pinned dual-ABI sequence at runtime: `spill3 : u8 -> i32 -> u16 -> u16` places the u8 in lane T, spills the wide i32 as TWO HL-stack words (high first, low last — N6) plus the trailing u16 word, and the stub consumes all three with the swap-pop idiom (N5), returning p0+p1-low+p2 = 7+1024+4000 = 5031; `combine : i32 -> i32 -> i32` keeps the wide FIRST param on the FT ladder, spills the second, and the stub returns it RECONSTRUCTED in the correct word order as the result ladder (low word via `stow ft,1` into the FT-ring cell, high word in FT) = 16778240 ($01000400 — high ≠ low, so a wrong-order stub prints a different value; a non-consuming stub leaves the wrapper popping a spilled word instead of the link — garbage return, no fresh Ready). **Known boundary — see the defect note below.** |
+| 6(b) extern wrapper runtime | `xwrap.ml8` + hand-written `xwrap_stub.asm` (linked via `ml8 build … xwrap_stub.asm` — the extras surface) | `XWRAP.NP`, default | `XW=5031 CB=16778240 MIX=10000 LN=2088` | The pinned dual-ABI sequence at runtime, one extern per placement class: `spill3 : u8 -> i32 -> u16 -> u16` places the u8 in lane T, spills the wide i32 as TWO HL-stack words (high first, low last — N6) plus the trailing u16 word, and the stub consumes all three with the swap-pop idiom (N5), returning p0+p1-low+p2 = 7+1024+4000 = 5031; `combine : i32 -> i32 -> i32` keeps the wide FIRST param on the FT ladder, spills the second, and the stub returns it RECONSTRUCTED in the correct word order as the result ladder (low word via `stow ft,1` into the FT-ring cell, high word in FT) = 16778240 ($01000400 — high ≠ low, so a wrong-order stub prints a different value; a non-consuming stub leaves the wrapper popping a spilled word instead of the link — garbage return, no fresh Ready); **M6.1**: `mix : u16 -> u16 -> u16 -> u16 -> u16` is the DE-PAIR case in its recorded MAJOR-1 shape (FT/BC/DE + ONE spill word; the stub sums the four distinct operands 1000+2000+3000+4000 = 10000 — pre-fix the phase-B pick left DE holding p0's cell and the run printed exactly 8000, the recorded defect arithmetic), and `lanes : u8*5` is the D/E-LANE case (all five byte lanes; the stub computes an asymmetric weighted sum — weights 8/4/2/256/1 over operands 1/2/4/8/16 = 2088 — so any lane swap, clobber or misrestored byte changes the output). Structural halves: `tests/emit.rs::m61_*` (five witnesses) + the inverted `de < ft` justification in the m1 golden + the N6 word-order assertion in `golden_extern_wrapper_dual_abi`. See the M6.1 note below. |
 | 6(c) alloc/free cycling | `cycle.ml8` | `CYCLE.NP`, `--heap 1024` | `CYCLE-OK` | One run cycling allocations through the free list: 100 iterations × 3 mixed-size blocks (200/100/40 payload — totals 206/106/46, ~358 B/iteration, ~35.8 KB ≈ 35× the heap) complete ONLY through reuse (else OOM trap). The sizes DECREASE in allocation order — the measured fixed-point requirement (a request never splits a larger free block when its own exact-size block is further down the list); stable through 1000 iterations (~350× the heap) in measurement. A reversed-size shape (200/40/100) was measured to GROW and OOM under the same heap — mid-list splitting is real no-coalescing v1 behaviour, recorded in the fragmentation section below. |
 | 6(e) fresh-argument idiom | `fresharg.ml8` | `FRSARG.NP`, `--heap 512` | `FRESH-OK` | The M5.2 lifetime rule at runtime: `let p = raw.addr_of (Bytes.create 18) in` poke the pattern through `p` → allocate same-size churn (4 × `Bytes.create 18` — an exact fit for the buffer's block) → read every pattern byte back. If the temp were released right after the `addr_of` call (the shape M5.2 removed), the first churn allocation would land exactly on the buffer and its marker write would corrupt the pattern (`FRESH-BAD <n>`); under the shipped discipline the buffer stays live through the whole body and all 18 bytes + the churn blocks' lengths read back exact. Structural: `tests/emit.rs::m52_r4_fresh_arg_temp_outlives_the_body` pins the emitted order. |
 | 6(d) SpineLoop depth | `list1000.ml8` (rides §6 item 5 above) | `LIST1K.NP`, default | `LEN=1000 SUM=500500 EQ=Y` | See the §6 item 5 detail — the spine-loop release/equality path over 1000 nodes completes at runtime; completion itself is the depth witness (recursive release cannot fit the 256-cell DE ring). |
 
-**Extern-wrapper placement defect found by the 6(b) witness (CONFIRMED at M6
-acceptance as MAJOR-1 — required hotfix before M7; not fixed in the M6
-record).** The witness's first run exposed a real `emit_extern_wrapper`
-defect. **Precise trigger: the wrapper corrupts a placement IFF ≥1 param is
-placed in the DE pair or the D/E lanes.** Such a placement implies an
-FT-resident placement exists (the first non-unit param always claims lane T /
-the FT pair / the wide ladder), and every ring read hubs through DE
-(`pick de,k`) — so the always-present phase-B FT-resident load clobbers the
-earlier DE-pair value and the whole DE pair, and any later ring read clobbers
-the D/E lanes' bytes (PICK writes the whole pair). Spilling is ORTHOGONAL: a
-spill-forcing signature that places nothing in DE/D/E never enters the
-corrupting path (the shipped witness is exactly that). Measured:
-`mix : u16->u16->u16->u16->u16` (FT/BC/DE + 1 spilled word) returned 8000
-(= the p0-clobber arithmetic) instead of 10000; the wrapper dump and the
-constraint cycle (D/E lane loads must precede the FT-resident load — their T
-hub clobbers FT — but the FT-resident pick-de hub clobbers them) are recorded
-in `xwrap.ml8`'s header comment. **Disposition (M6 acceptance,
-2026-12-19):** a pre-existing M4 baseline defect (the M4-accepted dual-ABI
-sequence that the goldens pin), CONFIRMED by independent review; a
-**required hotfix before the M7 final report / any extern-dependent use**
-(the M5.1 binding-hotfix precedent) — NOT an M6 acceptance blocker. Fix
-requirements: a DE-pair reorder; a D/E-lane route decision; runtime mix/D/E
-witnesses + structural goldens incl. the `de < ft` justification and an N6
-word-order assertion; **no placement-table change**. Changing the accepted M4
-wrapper sequence is not a Builder call. The shipped witness deliberately
-places nothing in D/E/DE, so it still exercises the full pinned sequence
-(lanes, ladder, wide + single HL-stack spills, N5 consumption, N6 order, STOW
-result-ladder protocol) without touching the defect.
+**Extern-wrapper placement defect (MAJOR-1) — FIXED by the M6.1 hotfix
+(2026-12-19).** The 6(b) witness's first run exposed a real
+`emit_extern_wrapper` defect; the M6 acceptance confirmed it as MAJOR-1 (a
+pre-existing M4 baseline defect — the wrapper corrupts a placement IFF ≥1
+param is placed in the DE pair or the D/E lanes: every ring read hubs through
+DE (`pick de,k` rewrites the whole pair), the phase-B FT-resident load is
+always present, and reordering alone cannot break the constraint cycle — D/E
+lane loads must precede phase B because their T hub clobbers FT, but
+phase B's pick-de hub clobbers them). Measured pre-fix:
+`mix : u16->u16->u16->u16->u16` returned 8000 (= the p0-clobber arithmetic)
+instead of 10000. **The M6.1 fix (no placement-table change):** the DE-pair
+load defers out of phase 0 to the LAST ring read before `jal` (nothing after
+it writes DE; the standard callee preserves DE — callee-saved); the D/E-lane
+bytes PARK in H/L (dead scratch inside the wrapper body — the internal link
+rides the HL stack, and step 3's pushes already ran) instead of storing into
+D/E, and restore after phase B through the exact sandwich
+`exg ft,hl / [ld e,t] / ld t,f / ld d,t / exg ft,hl` — the double EXG
+round-trips the FT-resident value through HL byte-exact (all three phase-B
+shapes), E restores before T is reused, and NO stack cell, flag or ring SP is
+written, so the jal-time HL-stack layout stays the exact standard-ABI one and
+only wrappers that place a D/E lane pay the extra instructions. The two
+fixes never meet in one wrapper (the DE pair claims lanes D+E — mutually
+exclusive with D/E-lane placements). **Witnesses:** runtime — `mix` (DE
+pair; expects `MIX=10000`, pre-fix 8000) and `lanes` (D/E lanes; asymmetric
+weights 8/4/2/256/1 over operands 1/2/4/8/16, expects `LN=2088` — any lane
+swap/clobber/misrestore changes it) ride the same `XWRAP.NP` acceptance run;
+structural — `tests/emit.rs::m61_*` (five: DE-load-last, park/restore exact
+sequence, D-only shape, no-cost-without-DE, six-shape combination sweep),
+the m1 golden's INVERTED `de < ft` justification, and the N6 word-order
+assertion in `golden_extern_wrapper_dual_abi`. Full record (root cause,
+sequence, invariants, evidence, residual risks): `IMPLEMENTATION-PLAN.md`
+M6.1. The original shipped spill3/combine witnesses are kept unchanged — they
+exercise the rest of the pinned sequence (lanes, ladder, wide + single spills,
+N5 consumption, N6 order, STOW result ladder).
 
 ## The 16 KiB CODE window (why two systems programs)
 
@@ -265,7 +271,7 @@ that hit this was fixed. New witnesses must pick short stems up front.
 | `tests/frontend.rs` | M1 lexer/layout/parser (+ golden dumps of `tests/fixtures/pos`) |
 | `tests/typecheck.rs` | M2 name resolution, HM inference, exhaustiveness, the 30 pinned negative fixtures (`NEG_EXPECTED`), CLI check/`--ast` modes |
 | `tests/core.rs` | M3 monomorphization, closure conversion/arity, RC pass |
-| `tests/emit.rs` | M4 emitter: API + CLI surfaces, toolchain smoke over every fixture, golden shapes (layout, allocator, traps, extern wrapper, dirty-RAM init, syscall table), DE-frame budget witnesses, the acceptance tail-loop golden, the M6b closure-record/indirect-call/K7 structural witness over `tests/accept/closure_rt.ml8`, determinism (fixtures AND the `tests/accept` sources) |
+| `tests/emit.rs` | M4 emitter: API + CLI surfaces, toolchain smoke over every fixture, golden shapes (layout, allocator, traps, extern wrapper, dirty-RAM init, syscall table), DE-frame budget witnesses, the acceptance tail-loop golden, the M6b closure-record/indirect-call/K7 structural witness over `tests/accept/closure_rt.ml8`, the M6.1 extern-wrapper hotfix structural witnesses (`m61_*` — DE-load-last, D/E park/restore, D-only shape, no-cost-without-DE, combination sweep), determinism (fixtures AND the `tests/accept` sources) |
 | `tests/stdlib.rs` | M5 stdlib sources compile under the compiler |
 | `tests/build.rs` | M6 product CLI: `ml8 build` end-to-end (NP, map Entry@$0000, extras, heap, keep-asm, error paths) + the CLI-level negative sweep |
 
@@ -289,7 +295,9 @@ fixture twice and requires byte-identical output.
   task 6 section above) — CONFIRMED at M6 acceptance as **MAJOR-1**
   (pre-existing M4 baseline); a required hotfix before the M7 final report /
   any extern-dependent use, not an M6 acceptance blocker (M4 goldens pin the
-  current sequence; changing it is not a Builder call).
+  current sequence; changing it was not a Builder call). **FIXED by the M6.1
+  hotfix (2026-12-19)** — record in `IMPLEMENTATION-PLAN.md` M6.1 and the
+  task-6 section above.
 - **Tools tidy-up**: `crash_probe.py`, `sp_probe.py`, `step_life.py`,
   `step_probe.py`, `step_watch.py`, `sysexit_probe.py`, `type_sp.py` moved
   from `tools/` top level to `tools/probes/` (provenance table in

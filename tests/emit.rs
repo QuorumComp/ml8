@@ -779,6 +779,14 @@ fn golden_extern_wrapper_dual_abi() {
     // (2) two HL-stack words pushed (the second i32: high word first)…
     assert_eq!(body.matches("\tld\thl,ft").count(), 2, "stack param words");
     assert_eq!(body.matches("\tpush\thl").count(), 3, "push hl ×3 (link + 2 words)");
+    // (2b) N6 word order (the structural half): the wide spill pushes its
+    // HIGH word first and its LOW word last, so the low word ends up on top,
+    // closest to the return address — the callee's swap-pop consumes
+    // low-then-high (the runtime half rides the xwrap `combine` witness).
+    // p1 (i32) sits at cells 2..4: high word slot 3, low word slot 4.
+    let hi = idx_after(body, "pick\tde,3", 0, "spill high word");
+    let lo = idx_after(body, "pick\tde,4", hi, "spill low word");
+    assert!(hi < lo, "N6: the wide spill must push the high word first, the low word last");
     // (3) the ladder: LSW onto the FT stack, then the MSW into FT…
     let lsw = idx_after(body, "push\tft", 0, "ladder LSW");
     let msw = body[..lsw].contains("pick\tde,2");
@@ -1632,10 +1640,24 @@ fn m1_extern_wrapper_loads_ft_resident_params_last() {
     // The FT-resident load (pick de,#1 / ld ft,de) must come AFTER the BC
     // transfer — the old declaration-order loop lost p0.
     let bc = idx_after(body, "ld\tbc,ft", 0, "p1 BC transfer");
-    let de = idx_after(body, "pick\tde,3", 0, "p2 DE load");
-    let ft = idx_after(body, "pick\tde,1", bc, "p0 FT-resident load");
+    let ft = idx_after(body, "pick\tde,1", 0, "p0 FT-resident load");
+    let de = idx_after(body, "pick\tde,3", ft, "p2 DE load");
+    // M1 ordering kept: the BC transfer (which hubs through FT) precedes the
+    // resident load.
     assert!(bc < ft, "the FT transfer must precede the resident load");
-    assert!(de < ft, "the DE load (phase A) must precede the resident load");
+    // M6.1 (MAJOR-1) — this assertion is INVERTED from the M1 version's
+    // `de < ft`: every `pick de,k` rewrites the WHOLE DE pair, so the DE-pair
+    // load must be the LAST ring read before `jal` — nothing after it writes
+    // DE, and the standard callee preserves DE (callee-saved), so the value
+    // survives the call. Pre-hotfix the DE load sat in phase 0 and the
+    // phase-B FT-resident pick clobbered it — the recorded 8000-vs-10000
+    // defect (MAJOR-1).
+    assert!(ft < de, "the DE-pair load must follow the FT-resident load (M6.1 deferral)");
+    let de_line_end = de + body[de..].find('\n').expect("DE load line");
+    assert!(
+        !body[de_line_end..].contains("pick\tde"),
+        "the deferred DE-pair load must be the last ring read before the call"
+    );
     // The spilled/wide golden keeps its shape (extern_wide fixture).
     let asm2 = emit_fixture("extern_wide.ml8");
     let w2 = idx_after(&asm2, "\nml8_extern_combine:", 0, "wrapper");
@@ -1644,6 +1666,238 @@ fn m1_extern_wrapper_loads_ft_resident_params_last() {
     let body2 = &asm2[w2..j2];
     assert!(body2.trim_start().starts_with("push\thl"), "link save first");
     assert_eq!(body2.matches("push\thl").count(), 3, "link + 2 spilled words");
+}
+
+// -- M6.1 (MAJOR-1): the extern-wrapper DE/D/E placement hotfix ---------------
+//
+// Root cause (MAJOR-1 record): every ring read (`pick de,k`) rewrites the
+// WHOLE DE pair, and the FT-resident load must stay last (M1: its T/FT writes
+// clobber any later lane load) — so a DE-pair load in phase 0 and D/E-lane
+// stores in phase 0 were both destroyed by the phase-B pick. The fix: the
+// DE-pair load defers to the last ring read before `jal` (the standard callee
+// preserves DE — callee-saved), and the D/E-lane bytes PARK in H/L (dead
+// scratch inside the wrapper body) across the ring reads, restored by an
+// `exg ft,hl` sandwich after phase B — the double EXG round-trips the
+// FT-resident value through HL byte-exact, so no live value is ever in T/F
+// while the restore's T writes run. No stack cell, flag or ring SP is
+// written: the jal-time HL-stack layout stays the exact standard-ABI one.
+// The runtime halves ride the xwrap witness (`mix` = the DE-pair case,
+// `lanes` = the D/E-lane case).
+
+/// The wrapper body between its label and the `jal`, for a source that
+/// declares+calls exactly one extern.
+fn extern_wrapper_body(asm: &str, name: &str) -> String {
+    let w = idx_after(asm, &format!("\nml8_extern_{name}:"), 0, "wrapper") + 1;
+    let j = idx_after(asm, &format!("jal\t{name}"), w, "standard call");
+    asm[w..j].to_string()
+}
+
+#[test]
+fn m61_extern_wrapper_de_pair_load_is_the_last_ring_read() {
+    // mix : u16*4 + u16 result → FT / BC / DE pairs + ONE spilled word —
+    // the runtime witness's DE-pair case in its recorded MAJOR-1 shape
+    // (pre-fix: the phase-B pick left DE holding p0's cell — the
+    // 8000-vs-10000 defect, reproduced to the digit by the xwrap run).
+    let src = "extern mix : u16 -> u16 -> u16 -> u16 -> u16\n\
+               let main = fun () -> let m = mix 1 2 3 4 in ()\n";
+    let asm = emit_ok(src);
+    let body = extern_wrapper_body(&asm, "mix");
+    // The spill word pushes first (step 2 — before every phase; p3 slot 4).
+    let s3 = idx_after(&body, "pick\tde,4", 0, "p3 spill read");
+    // The BC transfer (phase 0, hubs through FT) still precedes the
+    // FT-resident load (the M1 invariant).
+    let bc = idx_after(&body, "ld\tbc,ft", s3, "p1 BC transfer");
+    let ft = idx_after(&body, "pick\tde,1", bc, "p0 FT-resident load");
+    // The deferred DE-pair load (slot 3) comes after phase B…
+    let de = idx_after(&body, "pick\tde,3", ft, "deferred DE-pair load");
+    let de_line_end = de + body[de..].find('\n').expect("DE load line");
+    // …and is the LAST ring read: nothing between it and `jal`.
+    assert!(s3 < bc && bc < ft && ft < de, "spill/BC/FT/DE ordering");
+    assert!(
+        !body[de_line_end..].contains("pick\tde"),
+        "the deferred DE-pair load must be the last ring read before the call"
+    );
+    assert!(
+        !body.contains("exg\tft,hl"),
+        "a DE-pair placement excludes D/E lanes — no restore block may appear"
+    );
+    assert_eq!(body.matches("\tpush\thl").count(), 2, "link + 1 spill word only");
+}
+
+#[test]
+fn m61_extern_wrapper_de_lanes_park_in_hl_and_restore_after_phase_b() {
+    // lanes : u8*5 → all five byte lanes (T, B, C, D, E) — the runtime
+    // witness's D/E-lane case.
+    let src = "extern lanes : u8 -> u8 -> u8 -> u8 -> u8 -> u16\n\
+               let main = fun () -> let l = lanes 1 2 3 4 5 in ()\n";
+    let asm = emit_ok(src);
+    let body = extern_wrapper_body(&asm, "lanes");
+    // The D/E bytes PARK in H/L, each right after its own frame read — the
+    // stores into D/E that phase 0 used to emit are gone (the next ring read
+    // would rewrite them anyway).
+    let pd = idx_after(&body, "pick\tde,4", 0, "D-lane frame read");
+    let hd = idx_after(&body, "ld\th,t", pd, "D-lane park (H)");
+    let pe = idx_after(&body, "pick\tde,5", hd, "E-lane frame read");
+    let le = idx_after(&body, "ld\tl,t", pe, "E-lane park (L)");
+    // Phase B (lane T — the only FT-resident placement here) follows the
+    // parks, then the restore sandwich.
+    let ft = idx_after(&body, "pick\tde,1", le, "phase-B lane-T load");
+    let r1 = idx_after(&body, "exg\tft,hl", ft, "restore exg #1");
+    let re = idx_after(&body, "ld\te,t", r1, "E restore — BEFORE T is reused");
+    let tf = idx_after(&body, "ld\tt,f", re, "T <- the parked D byte");
+    let rd = idx_after(&body, "ld\td,t", tf, "D restore");
+    let r2 = idx_after(&body, "exg\tft,hl", rd, "restore exg #2");
+    // Ordering: parks < phase B < restore; the D/E stores exist ONLY inside
+    // the restore (after phase B — the FT-resident value is safe in the
+    // sandwich's HL detour); no ring read runs inside the sandwich; and
+    // `jal` follows exg #2 immediately.
+    assert!(hd < le && le < ft && ft < r1, "park / phase-B / restore ordering");
+    assert!(!body[pd..r1].contains("ld\td,t"), "no D store before the restore");
+    assert!(!body[pd..r1].contains("ld\te,t"), "no E store before the restore");
+    assert!(!body[r1..r2].contains("pick\tde"), "the restore must not ring-read");
+    assert_eq!(body[r2..].trim(), "exg\tft,hl", "the call must follow the restore");
+    // The park route costs NO stack ops: the HL stack carries the link only
+    // (the jal-time layout stays the exact standard-ABI one).
+    assert_eq!(body.matches("\tpush\thl").count(), 1, "link save only — parks ride registers");
+    assert_eq!(body.matches("\texg\tft,hl").count(), 2, "exactly the restore sandwich");
+}
+
+#[test]
+fn m61_extern_wrapper_d_lane_only_parks_and_restores_without_e() {
+    // u8*4 → T, B, C, D — the D-lane-only shape (E is never claimed: the
+    // lane claim ascends). The restore skips the E store.
+    let src = "extern f4 : u8 -> u8 -> u8 -> u8 -> u16\n\
+               let main = fun () -> let x = f4 1 2 3 4 in ()\n";
+    let asm = emit_ok(src);
+    let body = extern_wrapper_body(&asm, "f4");
+    let hd = idx_after(&body, "ld\th,t", 0, "D-lane park (H)");
+    let ft = idx_after(&body, "pick\tde,1", hd, "phase-B lane-T load");
+    let r1 = idx_after(&body, "exg\tft,hl", ft, "restore exg #1");
+    let tf = idx_after(&body, "ld\tt,f", r1, "T <- the parked D byte");
+    let rd = idx_after(&body, "ld\td,t", tf, "D restore");
+    let r2 = idx_after(&body, "exg\tft,hl", rd, "restore exg #2");
+    assert!(hd < ft && ft < r1, "park / phase-B / restore ordering");
+    assert!(
+        !body.contains("ld\te,t"),
+        "a D-only placement must not write E (the lane was never claimed)"
+    );
+    assert!(!body.contains("ld\tl,t"), "no E park without an E lane");
+    assert_eq!(body[r2..].trim(), "exg\tft,hl", "the call must follow the restore");
+    assert_eq!(body.matches("\tpush\thl").count(), 1, "link save only");
+}
+
+#[test]
+fn m61_extern_wrapper_no_parking_or_deferral_without_de_placement() {
+    // Wrappers that place nothing in DE/D/E keep the exact M4 shape — the
+    // hotfix costs them nothing (the task's "only pay extra instructions for
+    // wrappers needing it"): no exg sandwich, no H/L parks, no D/E stores.
+    let asm = emit_fixture("extern_wide.ml8"); // combine : i32->i32->i32 — ladder + spills
+    let body = extern_wrapper_body(&asm, "combine");
+    assert!(!body.contains("exg"), "no restore block without D/E lanes");
+    assert!(!body.contains("ld\th,t") && !body.contains("ld\tl,t"), "no parks");
+    assert!(!body.contains("ld\td,t") && !body.contains("ld\te,t"), "no lane stores");
+    // The plain FT+BC pair shape (no DE, no lanes) likewise.
+    let src = "extern f2 : u16 -> u16 -> u16\n\
+               let main = fun () -> let x = f2 1 2 in ()\n";
+    let asm2 = emit_ok(src);
+    let body2 = extern_wrapper_body(&asm2, "f2");
+    assert!(!body2.contains("exg") && !body2.contains("ld\th,t") && !body2.contains("ld\tl,t"));
+    assert!(idx_after(&body2, "ld\tbc,ft", 0, "BC transfer")
+        < idx_after(&body2, "pick\tde,1", 0, "FT-resident load"),
+        "the M1 ordering is untouched for the simple shape");
+}
+
+#[test]
+fn m61_extern_wrapper_placement_combination_sweep() {
+    // The combination audit over the placement classes the standard table can
+    // produce around the hotfixed shapes: ladder+DE-pair (s1), FT-pair+D/E
+    // lanes (s2), lane-T+BC-pair+D/E lanes+spill (s3), all-five-lanes+spill
+    // (s4), unit+FT/BC/DE (s5), ladder+D/E lanes (s6 — the INFO-polish
+    // addition: a wide FIRST param takes the FT ladder, the four u8s fill
+    // B/C/D/E). Universal invariants per shape:
+    //   * a D/E store (`ld d,t`/`ld e,t`) appears ONLY inside the restore
+    //     sandwich — never in phase 0;
+    //   * the sandwich is exactly two `exg ft,hl` with `ld t,f` then
+    //     `ld d,t` between (and `ld e,t` ahead of them when the E lane is
+    //     parked), no ring read inside, and `jal` right after;
+    //   * wrappers without D/E lanes carry no sandwich at all, and their
+    //     last ring read (the deferred DE-pair load, when placed) abuts the
+    //     call;
+    //   * the HL stack carries link + spill words ONLY (the park route adds
+    //     no stack op).
+    let cases: &[(&str, &str, usize)] = &[
+        ("extern s1 : i32 -> u8 -> u8 -> u16 -> u16\nlet main = fun () -> let x = s1 1 2 3 4 in ()\n", "s1", 0),
+        ("extern s2 : u16 -> u8 -> u8 -> u8 -> u8 -> u16\nlet main = fun () -> let x = s2 1 2 3 4 5 in ()\n", "s2", 0),
+        ("extern s3 : u8 -> u16 -> u8 -> u8 -> u8 -> u16\nlet main = fun () -> let x = s3 1 2 3 4 5 in ()\n", "s3", 1),
+        ("extern s4 : u8 -> u8 -> u8 -> u8 -> u8 -> u16 -> u16\nlet main = fun () -> let x = s4 1 2 3 4 5 6 in ()\n", "s4", 1),
+        ("extern s5 : unit -> u16 -> u16 -> u16 -> u16\nlet main = fun () -> let x = s5 () 1 2 3 in ()\n", "s5", 0),
+        ("extern s6 : i32 -> u8 -> u8 -> u8 -> u8 -> u16\nlet main = fun () -> let x = s6 1 2 3 4 5 in ()\n", "s6", 0),
+    ];
+    for (src, name, stack_words) in cases {
+        let asm = emit_ok(src);
+        let body = extern_wrapper_body(&asm, name);
+        let has_parks = body.contains("ld\th,t") || body.contains("ld\tl,t");
+        if has_parks {
+            let r1 = idx_after(&body, "exg\tft,hl", 0, "restore exg #1");
+            assert!(
+                !body[..r1].contains("ld\td,t") && !body[..r1].contains("ld\te,t"),
+                "{name}: a D/E store may appear only inside the restore sandwich"
+            );
+            let r2 = idx_after(&body, "exg\tft,hl", r1 + 1, "restore exg #2");
+            let mid = &body[r1..r2];
+            assert!(!mid.contains("pick\tde"), "{name}: no ring read inside the sandwich");
+            let tf = idx_after(mid, "ld\tt,f", 0, "T <- the parked D byte");
+            // The D restore must follow the T staging (the search itself
+            // enforces the order — it panics otherwise).
+            idx_after(mid, "ld\td,t", tf, "D restore after the T staging");
+            if body.contains("ld\te,t") {
+                let re = idx_after(mid, "ld\te,t", 0, "E restore");
+                assert!(re < tf, "{name}: E restores before T is reused");
+            }
+            assert_eq!(
+                body[r2..].trim(), "exg\tft,hl",
+                "{name}: the call must follow the restore (lanes exclude the DE pair)"
+            );
+        } else {
+            assert!(!body.contains("exg"), "{name}: no sandwich without D/E lanes");
+            // The last ring read abuts the call — the deferred DE-pair load
+            // (s1/s5 place DE; the assertion also holds for a no-DE shape).
+            let mut pos = 0;
+            let mut last: Option<usize> = None;
+            while let Some(k) = body[pos..].find("pick\tde") {
+                last = Some(pos + k);
+                pos += k + 1;
+            }
+            if let Some(lp) = last {
+                let lp_line_end = lp + body[lp..].find('\n').expect("pick line");
+                assert_eq!(body[lp..].matches("pick\tde").count(), 1, "{name}: one final ring read");
+                assert_eq!(
+                    body[lp_line_end..].trim(), "",
+                    "{name}: the final ring read (deferred DE-pair load) must abut the call"
+                );
+            }
+        }
+        assert_eq!(
+            body.matches("\tpush\thl").count(), 1 + stack_words,
+            "{name}: HL stack = link + {stack_words} spill word(s) — the park route adds none"
+        );
+    }
+    // s6 — the missing combination the audit now covers: a wide FIRST param
+    // (the FT ladder — which IS the phase-B shape here) + D/E lanes (the four
+    // u8s fill B/C/D/E, the D/E bytes park). The universal invariants above
+    // already ran on it; these pin the ladder-specific shape: the parks, the
+    // ladder's single LSW commit, the restore, and the call abutting the
+    // restore (no DE-pair deferral — the lanes exclude the DE pair).
+    let asm = emit_ok("extern s6 : i32 -> u8 -> u8 -> u8 -> u8 -> u16\nlet main = fun () -> let x = s6 1 2 3 4 5 in ()\n");
+    let body = extern_wrapper_body(&asm, "s6");
+    let hd = idx_after(&body, "ld\th,t", 0, "D-lane park (H)");
+    let le = idx_after(&body, "ld\tl,t", hd, "E-lane park (L)");
+    let lad = idx_after(&body, "push\tft", le, "ladder LSW commit (phase B)");
+    let r1 = idx_after(&body, "exg\tft,hl", lad, "restore exg #1");
+    let r2 = idx_after(&body, "exg\tft,hl", r1 + 1, "restore exg #2");
+    assert!(hd < le && le < lad && lad < r1, "parks / ladder / restore ordering");
+    assert_eq!(body.matches("\tpush\tft").count(), 1, "the ladder commits exactly its LSW cell");
+    assert_eq!(body[r2..].trim(), "exg\tft,hl", "no DE-pair deferral — the call abuts the restore");
 }
 
 #[test]

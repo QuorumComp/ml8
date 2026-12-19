@@ -40,7 +40,9 @@ Plus the M4/M5.2 carry-forward runtime witnesses (plan M6 task 6):
   xwrap       (b) the extern wrapper at runtime: hand-written ASMotor stub
                linked via the `ml8 build` extras surface; HL-stack param
                spill + swap-pop consumption (N5) + wide-word order (N6) +
-               the STOW result-ladder protocol
+               the STOW result-ladder protocol; M6.1 (MAJOR-1): the deferred
+               DE-pair load (`mix`) and the D/E-lane H/L park/restore
+               (`lanes`) ride the same run
   cycle       (c) single-run alloc/free cycling under --heap 1024 (mixed
                sizes, decreasing allocation order — the measured fixed
                point; completion IS the reuse evidence)
@@ -88,7 +90,7 @@ RUNS = [
     ("closure_rt", "closure_rt.ml8", "CLOSRT.NP", None, "",
      ["CLO=12 43 15", "CLO-OK"], None),
     ("xwrap", "xwrap.ml8", "XWRAP.NP", None, "",
-     ["XW=5031 CB=16778240"], None,
+     ["XW=5031 CB=16778240 MIX=10000 LN=2088"], None,
      [os.path.join(ACCEPT, "xwrap_stub.asm")]),
     ("cycle", "cycle.ml8", "CYCLE.NP", 1024, "",
      ["CYCLE-OK"], None),
