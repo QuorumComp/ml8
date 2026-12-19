@@ -1,6 +1,6 @@
 # REFACTOR PLAN — ml8 structural/code-health campaign
 
-**Status:** Stage A (plan + F1 pin/policy + Batch 0 + Batch 1), Batch 2 (emit/runtime split, commit `d83f8a6`), Batch 3 (mono split, commit `d5861f7`) and Batch 4 (infer split) are implemented, accepted by the independent Reviewer on 2026-12-19, and committed inside `ml8`. Remaining sequencing per the batch-order table below: E (Batch 5, closure + rc splits) next, then F, G; each batch starts only after the previous one has Reviewer sign-off and its commit.
+**Status:** Stage A (plan + F1 pin/policy + Batch 0 + Batch 1), Batch 2 (emit/runtime split, commit `d83f8a6`), Batch 3 (mono split, commit `d5861f7`), Batch 4 (infer split) and Batch 5 (closure + rc splits) are implemented, accepted by the independent Reviewer on 2026-12-19, and committed inside `ml8`. Remaining sequencing per the batch-order table below: F (Batch 6, unify + types splits) next, then G; each batch starts only after the previous one has Reviewer sign-off and its commit.
 **Baseline:** ml8 `90fac6a` (tree clean at assignment); v1 acceptance record remains in `IMPLEMENTATION-PLAN.md`.
 
 | Stage | Batch | State (2026-12-19) |
@@ -9,8 +9,8 @@
 | B | Batch 2 — emit/runtime split | done — Reviewer-accepted, committed |
 | C | Batch 3 — mono split | done — Reviewer-accepted 2026-12-19, committed |
 | D | Batch 4 — infer split | done — Reviewer-accepted 2026-12-19, committed |
-| E | Batch 5 — closure + rc splits | next |
-| F | Batch 6 — unify + types splits | pending |
+| E | Batch 5 — closure + rc splits | done — Reviewer-accepted 2026-12-19, committed |
+| F | Batch 6 — unify + types splits | next |
 | G | Batch F2 — Clippy cleanup + lint gate | pending |
 **Authority:** this file stages the refactor campaign only. `DESIGN-BRIEF.md` remains the language/ABI contract and `IMPLEMENTATION-PLAN.md` remains the milestone record.
 
@@ -149,6 +149,12 @@ Split `src/closure.rs` into `closure/{mod,scan,stage,tx}.rs` and `src/rc.rs`
 into `rc/{mod,walk,ctx,tx}.rs`. This is motion only. Preserve the pinned
 closure/arity/tail-mark contracts and the RC ownership/destructor/equality
 contracts, including their module-header documentation.
+
+Batch 5 review notes (2026-12-19): accepted with one condition — the moved
+module doc link is qualified as `crate::core::CoreProject::ClosureField`
+(applied before commit; `cargo doc --no-deps` is back to the 13 pre-existing
+warnings). The EOF trailing-newline normalization during the split is
+harmless; the 13 pre-existing doc-link warnings are carried to Batch F2.
 
 ## Batch 6 — unify + types split maps
 
