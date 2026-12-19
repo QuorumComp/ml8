@@ -1,14 +1,14 @@
 # REFACTOR PLAN — ml8 structural/code-health campaign
 
-**Status:** Stage A (plan + F1 pin/policy + Batch 0 + Batch 1) and Batch 2 (emit/runtime split) are implemented, accepted by the independent Reviewer on 2026-12-19, and committed inside `ml8`. Remaining sequencing per the batch-order table below: C (Batch 3, mono split) next, then D, E, F, G; each batch starts only after the previous one has Reviewer sign-off and its commit.
+**Status:** Stage A (plan + F1 pin/policy + Batch 0 + Batch 1), Batch 2 (emit/runtime split, commit `d83f8a6`) and Batch 3 (mono split) are implemented, accepted by the independent Reviewer on 2026-12-19, and committed inside `ml8`. Remaining sequencing per the batch-order table below: D (Batch 4, infer split) next, then E, F, G; each batch starts only after the previous one has Reviewer sign-off and its commit.
 **Baseline:** ml8 `90fac6a` (tree clean at assignment); v1 acceptance record remains in `IMPLEMENTATION-PLAN.md`.
 
 | Stage | Batch | State (2026-12-19) |
 |---|---|---|
 | A | Plan + F1 + Batch 0 + Batch 1 | done — Reviewer-accepted, committed |
 | B | Batch 2 — emit/runtime split | done — Reviewer-accepted, committed |
-| C | Batch 3 — mono split | next |
-| D | Batch 4 — infer split | pending |
+| C | Batch 3 — mono split | done — Reviewer-accepted 2026-12-19, committed |
+| D | Batch 4 — infer split | next |
 | E | Batch 5 — closure + rc splits | pending |
 | F | Batch 6 — unify + types splits | pending |
 | G | Batch F2 — Clippy cleanup + lint gate | pending |
